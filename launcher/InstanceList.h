@@ -53,10 +53,6 @@ using InstanceId = QString;
 using GroupId = QString;
 using InstanceLocator = std::pair<MinecraftInstance*, int>;
 
-enum class InstCreateError : std::uint8_t { NoCreateError = 0, NoSuchVersion, UnknownCreateError, InstExists, CantCreateDir };
-
-enum class GroupsState : std::uint8_t { NotLoaded, Steady, Dirty };
-
 struct TrashShortcutItem {
     ShortcutData data;
     QString trashPath;
@@ -68,6 +64,11 @@ struct TrashHistoryItem {
     QString trashPath;
     QString groupName;
     QList<TrashShortcutItem> shortcuts;
+};
+
+struct GroupData {
+    QString iconKey = "";
+    int refs = 0;
 };
 
 class InstanceList : public QAbstractListModel {
@@ -106,6 +107,7 @@ class InstanceList : public QAbstractListModel {
 
     /* O(n) */
     MinecraftInstance* getInstanceById(const QString& id) const;
+    int getInstIndex(MinecraftInstance* inst) const;
     /* O(n) */
     MinecraftInstance* getInstanceByManagedName(const QString& managedName) const;
     QModelIndex getInstanceIndexById(const QString& id) const;
@@ -114,6 +116,9 @@ class InstanceList : public QAbstractListModel {
 
     GroupId getInstanceGroup(const InstanceId& id) const;
     void setInstanceGroup(const InstanceId& id, GroupId name);
+
+    QString getGroupIconKey(const GroupId& groupName) const;
+    void setGroupIconKey(const GroupId& groupName, const QString& iconKey);
 
     void deleteGroup(const GroupId& name);
     void renameGroup(const GroupId& src, const GroupId& dst);
@@ -139,6 +144,8 @@ class InstanceList : public QAbstractListModel {
      */
     bool commitStagedInstance(const QString& keyPath, const InstanceTask& instanceTask, QString groupName);
 
+    int64_t getTotalPlayTime();
+
     Qt::DropActions supportedDragActions() const override;
 
     Qt::DropActions supportedDropActions() const override;
@@ -156,7 +163,6 @@ class InstanceList : public QAbstractListModel {
     const QStringList& instanceDirs() const { return m_instDirs; }
 
    signals:
-    void dataIsInvalid();
     void instancesChanged();
     void instanceSelectRequest(QString instanceId);
     void groupsChanged(QSet<QString> groups);
@@ -167,14 +173,10 @@ class InstanceList : public QAbstractListModel {
 
    private slots:
     void propertiesChanged(MinecraftInstance* inst);
-    void providerUpdated();
     void instanceDirContentsChanged(const QString& path);
 
    private:
-    int getInstIndex(MinecraftInstance* inst) const;
-    void migrateTotalPlayTime();
-    void suspendWatch();
-    void resumeWatch();
+    void updateTotalPlayTime();
     void add(std::vector<std::unique_ptr<MinecraftInstance>>& list);
     void loadGroupList();
     void saveGroupList();
@@ -185,11 +187,10 @@ class InstanceList : public QAbstractListModel {
     void decreaseGroupCount(const QString& group);
 
    private:
-    int m_watchLevel = 0;
-    bool m_dirty = false;
+    int64_t m_totalPlayTime = 0;
     std::vector<std::unique_ptr<MinecraftInstance>> m_instances;
     // id -> refs
-    QMap<QString, int> m_groupNameCache;
+    QMap<QString, GroupData> m_groupDataCache;
 
     SettingsObject* m_globalSettings;
     QStringList m_instDirs;

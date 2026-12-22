@@ -24,9 +24,11 @@
 #include "minecraft/mod/tasks/LocalResourceUpdateTask.h"
 #include "modplatform/flame/FlameAPI.h"
 #include "modplatform/flame/FlameModIndex.h"
+#include "modplatform/flame/FlamePackIndex.h"
 #include "settings/Setting.h"
 #include "tasks/SequentialTask.h"
 #include "tasks/Task.h"
+#include "ui/MultiDecorationItemDelegate.h"
 #include "ui/dialogs/CustomMessageBox.h"
 
 ResourceFolderModel::ResourceFolderModel(const QDir& dir, MinecraftInstance* instance, bool isIndexed, bool createDir, QObject* parent)
@@ -187,22 +189,11 @@ void ResourceFolderModel::installResourceWithFlameMetadata(const QString& path, 
             .provider = ModPlatform::ResourceProvider::FLAME,
         };
 
-        auto [job, response] = FlameAPI::get().getProject(vers.addonId.toString());
+        auto [job, response] = FlameAPI::get().getProjectTask(vers.addonId.toString());
         connect(job.get(), &Task::failed, this, install);
         connect(job.get(), &Task::aborted, this, install);
-        connect(job.get(), &Task::succeeded, this, [response, this, &vers, install, &pack] {
-            auto obj = Json::requireObject(*response, "data");
-            if (!obj) {
-                qWarning() << "Error while parsing JSON response for mod info:" << obj.error();
-                qDebug() << *response;
-                return;
-            }
-            auto loadRes = FlameMod::loadIndexedPack(pack, *obj);
-            if (!loadRes) {
-                qDebug() << *obj;
-                qWarning() << "Error while reading mod info:" << loadRes.error();
-            }
-            LocalResourceUpdateTask updateMetadata(indexDir(), pack, vers);
+        connect(job.get(), &Task::succeeded, this, [response, this, vers, install, pack] {
+            LocalResourceUpdateTask updateMetadata(indexDir(), *response, vers);
             connect(&updateMetadata, &Task::finished, this, install);
             updateMetadata.start();
         });
@@ -439,8 +430,18 @@ void ResourceFolderModel::onParseSucceeded(int ticket, const QString& resourceId
 Task* ResourceFolderModel::createUpdateTask()
 {
     auto indexDir2 = indexDir();
-    auto* task = new ResourceFolderLoadTask(dir(), indexDir2, m_isIndexed, m_firstFolderLoad,
-                                            [this](const QFileInfo& file) { return createResource(file); });
+    auto* task = new ResourceFolderLoadTask(dir(), indexDir2, m_isIndexed, m_firstFolderLoad, [this](const QFileInfo& file) {
+        auto* resource = createResource(file);
+        connect(resource, &Resource::iconChanged, this, [this, resource] {
+            const int row = m_resourcesIndex.value(resource->internalId());
+            emit iconChanged(row);
+
+            if (m_showImages && supportsImage()) {
+                emit dataChanged(index(row, NameColumn), index(row, NameColumn), { Qt::DecorationRole });
+            }
+        });
+        return resource;
+    });
     m_firstFolderLoad = false;
     return task;
 }
@@ -570,15 +571,14 @@ QVariant ResourceFolderModel::data(const QModelIndex& index, int role) const
                 }
 
                 if (at(row).isSymLinkUnder(instDirPath())) {
-                    tooltip +=
-                        m_resources[row]->internalId() +
-                        tr("\nWarning: This resource is symbolically linked from elsewhere. Editing it will also change the original."
-                           "\nCanonical Path: %1")
-                            .arg(at(row).fileinfo().canonicalFilePath());
+                    tooltip += m_resources[row]->internalId() +
+                               tr("\nThis resource is symbolically linked from elsewhere. Editing it will also change the original."
+                                  "\nCanonical Path: %1")
+                                   .arg(at(row).fileinfo().canonicalFilePath());
                 }
 
                 if (at(row).isMoreThanOneHardLink()) {
-                    tooltip += tr("\nWarning: This resource is hard linked elsewhere. Editing it will also change the original.");
+                    tooltip += tr("\nThis resource is hard linked elsewhere. Editing it will also change the original.");
                 }
             }
 
@@ -586,14 +586,13 @@ QVariant ResourceFolderModel::data(const QModelIndex& index, int role) const
         }
         case Qt::DecorationRole: {
             if (column == NameColumn) {
-                if (APPLICATION->settings()->get("ShowModIncompat").toBool() && at(row).hasIssues()) {
-                    return QIcon::fromTheme("status-bad");
-                }
-                if (at(row).isSymLinkUnder(instDirPath()) || at(row).isMoreThanOneHardLink()) {
-                    return QIcon::fromTheme("status-yellow");
-                }
+                QVariant result;
+                result.setValue(icons(row));
+                return result;
             }
-
+            if (column == VersionColumn && at(row).lockUpdate()) {
+                return QIcon::fromTheme("status-locked");
+            }
             return {};
         }
         case Qt::CheckStateRole:
@@ -601,14 +600,42 @@ QVariant ResourceFolderModel::data(const QModelIndex& index, int role) const
                 return m_resources[row]->enabled() ? Qt::Checked : Qt::Unchecked;
             }
             return {};
-        case Qt::UserRole:
-            if (column == LockUpdateColumn) {
-                return at(row).lockUpdate();
+        case Qt::SizeHintRole:
+            if (m_showImages && supportsImage() && column == NameColumn) {
+                return QSize(0, 38);
             }
             return {};
         default:
             return {};
     }
+}
+
+QList<MultiDecorationItemDelegate::Icon> ResourceFolderModel::icons(int row) const
+{
+    QList<MultiDecorationItemDelegate::Icon> result;
+    static const QSize s_statusSize{ 16, 16 };
+
+    auto& resource = *m_resources.at(row);
+
+    if (APPLICATION->settings()->get("ShowModIncompat").toBool() && resource.hasIssues()) {
+        result.append({ .icon = QIcon::fromTheme("status-bad"), .size = s_statusSize });
+    }
+
+    if (resource.isSymLinkUnder(instDirPath()) || resource.isMoreThanOneHardLink()) {
+        result.append({ .icon = QIcon::fromTheme("status-linked"), .size = s_statusSize });
+    }
+
+    if (m_showImages && supportsImage()) {
+        static const QSize s_iconSize{ 32, 32 };
+        const auto pixmap = resource.icon(s_iconSize);
+        if (pixmap.isNull()) {
+            resource.loadIcon();
+        }
+        const auto icon = pixmap.isNull() ? resource.fallbackIcon() : QIcon(pixmap);
+        result.append({ .icon = icon, .size = s_iconSize });
+    }
+
+    return result;
 }
 
 bool ResourceFolderModel::setData(const QModelIndex& index, [[maybe_unused]] const QVariant& value, int role)
@@ -640,7 +667,6 @@ QVariant ResourceFolderModel::headerData(int section, [[maybe_unused]] Qt::Orien
                 case ProviderColumn:
                 case SizeColumn:
                 case FileNameColumn:
-                case LockUpdateColumn:
                     return columnNames().at(section);
                 default:
                     return {};
@@ -663,8 +689,6 @@ QVariant ResourceFolderModel::headerData(int section, [[maybe_unused]] Qt::Orien
                     return tr("The size of the resource.");
                 case FileNameColumn:
                     return tr("The file name of the resource.");
-                case LockUpdateColumn:
-                    return tr("Should this mod be updated?");
                 default:
                     return {};
             }
@@ -700,6 +724,9 @@ void ResourceFolderModel::saveColumns(QTreeView* tree)
             visibility[name] = !tree->isColumnHidden(i);
         }
     }
+    if (supportsImage()) {
+        visibility["Image"] = m_showImages;
+    }
     settings->set(visibilitySettingName, Json::fromMap(visibility));
 
     const auto sizesSettingName = QString("UI/%1_Page/ColumnSizes").arg(id());
@@ -711,7 +738,16 @@ void ResourceFolderModel::saveColumns(QTreeView* tree)
             sizes[name] = tree->header()->sectionSize(i);
         }
     }
+
     m_instance->settings()->set(sizesSettingName, Json::fromMap(sizes));
+
+    const auto sortSettingName = QString("UI/%1_Page/SortColumn").arg(id());
+    if (tree->isSortingEnabled()) {
+        const char chevron = tree->header()->sortIndicatorOrder() == Qt::AscendingOrder ? '^' : 'v';
+        m_instance->settings()->set(sortSettingName, m_columnNames[tree->header()->sortIndicatorSection()] + " " + chevron);
+    } else {
+        m_instance->settings()->reset(sortSettingName);
+    }
 }
 
 void ResourceFolderModel::loadColumns(QTreeView* tree)
@@ -720,8 +756,6 @@ void ResourceFolderModel::loadColumns(QTreeView* tree)
     const auto visibilitySettingName = QString("UI/%1_Page/ColumnsVisibility").arg(id());
 
     auto setVisible = [this, tree](const QVariant& value) {
-        // NOTE: updating visibility state causes sectionResized to fire and a save
-        tree->header()->blockSignals(true);
         auto visibility = Json::toMap(value.toString());
         for (auto i = 0; i < m_columnNames.size(); ++i) {
             if (m_columnsHideable[i]) {
@@ -729,7 +763,8 @@ void ResourceFolderModel::loadColumns(QTreeView* tree)
                 tree->setColumnHidden(i, !visibility.value(name, false).toBool());
             }
         }
-        tree->header()->blockSignals(false);
+
+        m_showImages = visibility.value("Image").toBool();
     };
 
     const auto defaultValue = Json::fromMap({
@@ -751,14 +786,17 @@ void ResourceFolderModel::loadColumns(QTreeView* tree)
     auto gSetting = APPLICATION->settings()->getOrRegisterSetting(visibilitySettingName, defaultValue);
     connect(gSetting.get(), &Setting::SettingChanged, tree, [this, setVisible, overrideSettingName](const Setting&, const QVariant& value) {
         if (!m_instance->settings()->get(overrideSettingName).toBool()) {
+            bool prevShowImages = m_showImages;
             setVisible(value);
+            if (prevShowImages != m_showImages) {
+                emit sizeHintChanged();
+            }
         }
     });
 
     const auto sizesSettingName = QString("UI/%1_Page/ColumnSizes").arg(id());
     const auto sizesSetting = m_instance->settings()->getOrRegisterSetting(sizesSettingName, "{}");
     auto sizes = Json::toMap(sizesSetting->get().toString());
-    tree->header()->blockSignals(true);
     for (int i = 0; i < m_columnNames.size(); ++i) {
         const auto resizeMode = tree->header()->sectionResizeMode(i);
         if (resizeMode != QHeaderView::Interactive || tree->isColumnHidden(i)) {
@@ -773,7 +811,24 @@ void ResourceFolderModel::loadColumns(QTreeView* tree)
             tree->header()->resizeSection(i, size);
         }
     }
-    tree->header()->blockSignals(false);
+
+    const auto sortSettingName = QString("UI/%1_Page/SortColumn").arg(id());
+    const auto sort = m_instance->settings()->getOrRegisterSetting(sortSettingName)->get().toString();
+    if (!sort.isEmpty()) {
+        Qt::SortOrder order = Qt::AscendingOrder;
+        QString columnName = sort;
+        if (sort.endsWith(" ^")) {
+            order = Qt::AscendingOrder;
+            columnName.chop(2);
+        } else if (sort.endsWith(" v")) {
+            order = Qt::DescendingOrder;
+            columnName.chop(2);
+        }
+
+        if (const auto columnIdx = m_columnNames.indexOf(columnName); columnIdx != -1) {
+            tree->sortByColumn(static_cast<int>(columnIdx), order);
+        }
+    }
 }
 
 QMenu* ResourceFolderModel::createHeaderContextMenu(QTreeView* tree)
@@ -796,6 +851,20 @@ QMenu* ResourceFolderModel::createHeaderContextMenu(QTreeView* tree)
     }
     menu->addSeparator()->setText(tr("Show / Hide Columns"));
 
+    if (supportsImage()) {
+        auto* imageAction = new QAction(tr("Image"));
+        imageAction->setCheckable(true);
+        imageAction->setChecked(m_showImages);
+
+        connect(imageAction, &QAction::toggled, tree, [this, tree](bool toggled) {
+            m_showImages = toggled;
+            emit sizeHintChanged();
+            saveColumns(tree);
+        });
+
+        menu->addAction(imageAction);
+    }
+
     for (int col = 0; col < columnCount(); ++col) {
         // Skip creating actions for columns that should not be hidden
         if (!m_columnsHideable.at(col)) {
@@ -808,14 +877,12 @@ QMenu* ResourceFolderModel::createHeaderContextMenu(QTreeView* tree)
         act->setChecked(!tree->isColumnHidden(col));
 
         connect(act, &QAction::toggled, tree, [this, col, tree](bool toggled) {
-            tree->header()->blockSignals(true);
             tree->setColumnHidden(col, !toggled);
             for (int c = 0; c < columnCount(); ++c) {
                 if (m_columnResizeModes.at(c) == QHeaderView::ResizeToContents) {
                     tree->resizeColumnToContents(c);
                 }
             }
-            tree->header()->blockSignals(false);
             saveColumns(tree);
         });
 
@@ -937,7 +1004,7 @@ void ResourceFolderModel::applyUpdates(QSet<QString>& currentSet, QSet<QString>&
             }
 
             m_resources[row].swap(newResource);
-            newResource->updateIssues(m_instance);
+            m_resources[row]->updateIssues(m_instance);
 
             resolveResource(m_resources.at(row));
             emit dataChanged(index(row, 0), index(row, columnCount(QModelIndex()) - 1));
@@ -1019,7 +1086,7 @@ QList<Resource*> ResourceFolderModel::allResources()
 {
     QList<Resource*> result;
     result.reserve(m_resources.size());
-    for (const Resource ::Ptr& resource : m_resources) {
+    for (const Resource::Ptr& resource : m_resources) {
         result.append((resource.get()));
     }
     return result;
@@ -1044,9 +1111,9 @@ bool ResourceFolderModel::setUpdateLock(const QModelIndexList& indexes, EnableAc
     }
 
     bool succeeded = true;
-    auto updateColumn = static_cast<int>(columnNames(false).indexOf("Update"));
+    auto versionColumn = static_cast<int>(columnNames(false).indexOf("Version"));
     for (const auto& idx : indexes) {
-        if (!validateIndex(idx) || idx.column() != updateColumn) {
+        if (!validateIndex(idx) || idx.column() != 0) {
             continue;
         }
 
@@ -1077,7 +1144,10 @@ bool ResourceFolderModel::setUpdateLock(const QModelIndexList& indexes, EnableAc
             meta->lockUpdate = lockUpdate;
             Metadata::update(indexDir(), *meta.get());
             resource->setMetadata(*meta.get());
-            emit dataChanged(index(row, updateColumn), index(row, columnCount(QModelIndex()) - 1));
+
+            if (versionColumn != -1) {
+                emit dataChanged(index(row, versionColumn), index(row, versionColumn));
+            }
         }
     }
 

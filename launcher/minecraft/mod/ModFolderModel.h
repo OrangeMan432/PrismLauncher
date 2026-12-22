@@ -60,7 +60,6 @@ class ModFolderModel : public ResourceFolderModel {
    public:
     enum Columns : std::uint8_t {
         ActiveColumn = 0,
-        ImageColumn,
         NameColumn,
         VersionColumn,
         DateColumn,
@@ -73,12 +72,11 @@ class ModFolderModel : public ResourceFolderModel {
         RequiresColumn,
         RequiredByColumn,
         FileNameColumn,
-        LockUpdateColumn,
         NumColumns
     };
-    ModFolderModel(const QDir& dir, MinecraftInstance* instance, bool isIndexed, bool createDir, QObject* parent = nullptr);
+    ModFolderModel(const QDir& dir, MinecraftInstance* instance, bool isIndexed, bool createDir, QString id, QObject* parent = nullptr);
 
-    QString id() const override { return "mods"; }
+    QString id() const override { return m_id; }
 
     QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
 
@@ -95,17 +93,20 @@ class ModFolderModel : public ResourceFolderModel {
 
     QModelIndexList getAffectedMods(const QModelIndexList& indexes, EnableAction action);
 
-    RESOURCE_HELPERS(Mod)
-
-   public:
     QStringList requiresList(const QString& id) const;
     QStringList requiredByList(const QString& id) const;
+
+    bool supportsImage() const override { return true; }
+
+    RESOURCE_HELPERS(Mod)
 
    private slots:
     void onParseSucceeded(int ticket, const QString& resourceId) override;
     void onParseFinished();
 
    private:
+    QString m_id;
+
     QHash<QString, QSet<Mod*>> m_requiredBy;
     QHash<QString, QSet<Mod*>> m_requires;
 };

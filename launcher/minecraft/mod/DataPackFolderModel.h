@@ -45,14 +45,12 @@ class DataPackFolderModel : public ResourceFolderModel {
    public:
     enum Columns : std::uint8_t {
         ActiveColumn = 0,
-        ImageColumn,
         NameColumn,
         VersionColumn,
         PackFormatColumn,
         DateColumn,
         SizeColumn,
         FileNameColumn,
-        LockUpdateColumn,
         NumColumns
     };
 
@@ -71,6 +69,8 @@ class DataPackFolderModel : public ResourceFolderModel {
 
     [[nodiscard]] Resource* createResource(const QFileInfo& file) override;
     [[nodiscard]] Task* createParseTask(Resource& /*unused*/) override;
+
+    bool supportsImage() const override { return true; }
 
     RESOURCE_HELPERS(DataPack)
 };

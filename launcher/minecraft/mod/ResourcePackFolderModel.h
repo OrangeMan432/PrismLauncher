@@ -9,7 +9,6 @@ class ResourcePackFolderModel : public ResourceFolderModel {
    public:
     enum Columns : std::uint8_t {
         ActiveColumn = 0,
-        ImageColumn,
         NameColumn,
         VersionColumn,
         PackFormatColumn,
@@ -17,7 +16,6 @@ class ResourcePackFolderModel : public ResourceFolderModel {
         ProviderColumn,
         SizeColumn,
         FileNameColumn,
-        LockUpdateColumn,
         NumColumns
     };
 
@@ -36,6 +34,8 @@ class ResourcePackFolderModel : public ResourceFolderModel {
 
     [[nodiscard]] Resource* createResource(const QFileInfo& file) override { return new ResourcePack(file); }
     [[nodiscard]] Task* createParseTask(Resource& /*unused*/) override;
+
+    bool supportsImage() const override { return true; }
 
     RESOURCE_HELPERS(ResourcePack)
 };

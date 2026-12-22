@@ -117,9 +117,6 @@ class Application : public QApplication {
     bool event(QEvent* event) override;
 
     SettingsObject* settings() const { return m_settings.get(); }
-    SettingsObject* playtimeSettings() const { return m_playtimeSettings.get(); }
-
-    qint64 timeSinceStart() const { return m_startTime.msecsTo(QDateTime::currentDateTime()); }
 
     static QIcon logo();
 
@@ -243,8 +240,6 @@ class Application : public QApplication {
     mutable QMutex m_qsaveResourcesMutex;
 
    private:
-    QDateTime m_startTime;
-
     std::unique_ptr<QNetworkAccessManager> m_network;
 
     std::unique_ptr<ExternalUpdater> m_updater;
@@ -254,13 +249,11 @@ class Application : public QApplication {
     std::unique_ptr<Meta::Index> m_metadataIndex;
 
     std::unique_ptr<SettingsObject> m_settings;
-    std::unique_ptr<SettingsObject> m_playtimeSettings;
     std::unique_ptr<InstanceList> m_instances;
     std::unique_ptr<IconList> m_icons;
     std::unique_ptr<JavaInstallList> m_javalist;
     std::unique_ptr<TranslationsModel> m_translations;
     std::unique_ptr<GenericPageProvider> m_globalSettingsProvider;
-    QSet<QString> m_features;
     std::unique_ptr<ThemeManager> m_themeManager;
 
     QMap<QString, std::shared_ptr<BaseProfilerFactory>> m_profilers;
@@ -274,14 +267,6 @@ class Application : public QApplication {
 #ifdef Q_OS_MACOS
     Qt::ApplicationState m_prevAppState = Qt::ApplicationInactive;
 #endif
-
-    // FIXME: attach to instances instead.
-    struct InstanceXtras {
-        InstanceWindow* window = nullptr;
-        std::unique_ptr<LaunchController> controller;
-    };
-    std::map<QString, InstanceXtras> m_instanceExtras;
-    mutable QMutex m_instanceExtrasMutex;
 
     // main state variables
     size_t m_openWindows = 0;

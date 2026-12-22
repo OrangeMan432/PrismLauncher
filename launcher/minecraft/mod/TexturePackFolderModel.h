@@ -46,13 +46,12 @@ class TexturePackFolderModel : public ResourceFolderModel {
    public:
     enum Columns : std::uint8_t {
         ActiveColumn = 0,
-        ImageColumn,
         NameColumn,
+        VersionColumn,
         DateColumn,
         ProviderColumn,
         SizeColumn,
         FileNameColumn,
-        LockUpdateColumn,
         NumColumns
     };
 
@@ -71,6 +70,8 @@ class TexturePackFolderModel : public ResourceFolderModel {
 
     [[nodiscard]] Resource* createResource(const QFileInfo& file) override { return new TexturePack(file); }
     [[nodiscard]] Task* createParseTask(Resource& /*unused*/) override;
+
+    bool supportsImage() const override { return true; }
 
     RESOURCE_HELPERS(TexturePack)
 };

@@ -17,6 +17,7 @@
 
 #include <QProcess>
 #include <QStringList>
+#include <array>
 #include "java/JavaInstall.h"
 
 #ifdef Q_OS_WIN

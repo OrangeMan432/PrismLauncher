@@ -136,19 +136,24 @@ void ModrinthPage::onSelectionChanged(QModelIndex curr, [[maybe_unused]] QModelI
 
     if (!m_current->extraDataLoaded) {
         qDebug() << "Loading modrinth modpack information";
-        ResourceAPI::Callback<ModPlatform::IndexedPack::Ptr> callbacks;
 
         auto id = m_current->addonId;
-        callbacks.onFail = [this](const QString& reason, int) {
-            CustomMessageBox::selectable(this, tr("Error"), reason, QMessageBox::Critical)->exec();
-        };
-        callbacks.onSucceed = [this, id, curr](auto& pack) {
+        auto [job, response] = ModrinthAPI::get().getProjectTask(m_current->addonId.toString(), true);
+
+        QObject::connect(job.get(), &NetJob::succeeded, job.get(), [this, id, curr, response] {
             if (id != m_current->addonId) {
                 return;  // wrong request?
             }
 
+            // Preserve any version data already loaded into the pack, since the project request only carries the pack info
+            auto old = std::move(*m_current);
+            *m_current = *response;
+            m_current->versions = std::move(old.versions);
+            m_current->versionsLoaded = old.versionsLoaded;
+            m_current->authors = std::move(old.authors);
+
             QVariant currentUpdated;
-            currentUpdated.setValue(pack);
+            currentUpdated.setValue(m_current);
 
             if (!m_model->setData(curr, currentUpdated, Qt::UserRole)) {
                 qWarning() << "Failed to cache extra info for the current pack!";
@@ -156,11 +161,13 @@ void ModrinthPage::onSelectionChanged(QModelIndex curr, [[maybe_unused]] QModelI
 
             suggestCurrent();
             updateUI();
-        };
-        if (auto netJob = ModrinthAPI::get().getProjectInfo({ m_current }, callbacks); netJob) {
-            m_job = netJob;
-            m_job->start();
-        }
+        });
+        QObject::connect(job.get(), &NetJob::failed, job.get(), [this](const QString& reason) {
+            CustomMessageBox::selectable(this, tr("Error"), reason, QMessageBox::Critical)->exec();
+        });
+
+        m_job = job;
+        m_job->start();
 
     } else {
         updateUI();
@@ -212,7 +219,7 @@ void ModrinthPage::onSelectionChanged(QModelIndex curr, [[maybe_unused]] QModelI
 
     } else {
         for (const auto& version : m_current->versions) {
-            if (!version.version.contains(version.version)) {
+            if (!version.version.contains(version.versionNumber)) {
                 m_ui->versionSelectionBox->addItem(QString("%1 - %2").arg(version.version, version.versionNumber),
                                                    QVariant(version.fileId));
             } else {
@@ -373,7 +380,7 @@ QString ModrinthPage::getSerachTerm() const
 
 void ModrinthPage::createFilterWidget()
 {
-    auto* widget = ModFilterWidget::create(nullptr, true);
+    auto* widget = ModFilterWidget::create(nullptr, true, &ModrinthAPI::get());
     m_filterWidget.reset(widget);
     auto* old = m_ui->splitter->replaceWidget(0, m_filterWidget.get());
     // because we replaced the widget we also need to delete it

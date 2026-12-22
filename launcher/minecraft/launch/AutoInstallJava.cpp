@@ -40,6 +40,7 @@
 
 #include "Application.h"
 #include "FileSystem.h"
+#include "Json.h"
 #include "MessageLevel.h"
 #include "QObjectPtr.h"
 #include "SysInfo.h"
@@ -49,27 +50,54 @@
 #include "java/JavaVersion.h"
 #include "java/download/ArchiveDownloadTask.h"
 #include "java/download/ManifestDownloadTask.h"
-#include "java/download/SymlinkTask.h"
 #include "meta/Index.h"
 #include "minecraft/MinecraftInstance.h"
 #include "minecraft/PackProfile.h"
 #include "net/Mode.h"
+#if defined(Q_OS_MACOS)
+#include "java/download/SymlinkTask.h"
 #include "tasks/SequentialTask.h"
-
+#endif
 AutoInstallJava::AutoInstallJava(LaunchTask* parent)
     : LaunchStep(parent), m_instance(m_parent->instance()), m_supported_arch(SysInfo::getSupportedJavaArchitecture()) {};
 
 void AutoInstallJava::executeTask()
 {
-    auto settings = m_instance->settings();
-    if (!APPLICATION->settings()->get("AutomaticJavaSwitch").toBool() ||
-        (settings->get("OverrideJavaLocation").toBool() && QFileInfo::exists(settings->get("JavaPath").toString()))) {
+    auto* settings = m_instance->settings();
+
+    const auto autoSwitch = APPLICATION->settings()->get("AutomaticJavaSwitch").toBool();
+    const auto autoDownload = APPLICATION->settings()->get("AutomaticJavaDownload").toBool();
+    const auto alreadyHasJava = settings->get("OverrideJavaLocation").toBool() && QFileInfo::exists(settings->get("JavaPath").toString());
+    // Only auto-update if:
+    const auto autoUpdate = APPLICATION->settings()->get("AutomaticJavaUpdate").toBool() &&  // It has been explicitly enabled
+                            autoDownload &&                                                  // We are allowed to download Java
+                            settings->get("AutomaticJava").toBool();  // This launch step has (probably) ran before and installed Java
+    m_shouldCheckForUpdate = autoUpdate;
+    if (!autoSwitch || (alreadyHasJava && !autoUpdate)) {
         emitSucceeded();
         return;
     }
-    auto packProfile = m_instance->getPackProfile();
-    if (!APPLICATION->settings()->get("AutomaticJavaDownload").toBool()) {
-        auto javas = APPLICATION->javalist();
+    auto* packProfile = m_instance->getPackProfile();
+    auto compatibleJavaMajors = packProfile->getProfile()->getCompatibleJavaMajors();
+    auto pinnedJavas = Json::toMap(APPLICATION->settings()->get("PinnedJavaPaths").toString());
+
+    // java installations the user pinned to a specific major in the global settings win over
+    // both the detected installations and the Mojang downloads
+    for (int major : compatibleJavaMajors) {
+        auto pinned = pinnedJavas.value(QString::number(major)).toString();
+        if (pinned.isEmpty()) {
+            continue;
+        }
+        auto resolved = FS::ResolveExecutable(pinned);
+        if (resolved.isNull()) {
+            emit logLine(tr("The Java %1 path pinned in the settings does not exist: %2").arg(major).arg(pinned), MessageLevel::Warning);
+            continue;
+        }
+        setJavaPath(resolved);
+        return;
+    }
+    if (!autoDownload) {
+        auto* javas = APPLICATION->javalist();
         m_current_task = javas->getLoadTask();
         connect(m_current_task.get(), &Task::finished, this, [this, javas, packProfile] {
             for (auto i = 0; i < javas->count(); i++) {
@@ -112,13 +140,25 @@ void AutoInstallJava::executeTask()
     auto relativeBinary = FS::PathCombine(wantedJavaName, "bin", JavaUtils::javaExecutable);
     auto wantedJavaPath = javaDir.absoluteFilePath(relativeBinary);
     if (QFileInfo::exists(wantedJavaPath)) {
-        setJavaPathFromPartial();
-        return;
+        if (!autoUpdate) {
+            setJavaPathFromPartial();
+            return;
+        }
+
+        emit logLine(tr("Automatic Java updates are enabled"), MessageLevel::Launcher);
     }
     auto versionList = APPLICATION->metadataIndex()->get("net.minecraft.java");
     m_current_task = versionList->getLoadTask();
     connect(m_current_task.get(), &Task::succeeded, this, &AutoInstallJava::tryNextMajorJava);
-    connect(m_current_task.get(), &Task::failed, this, &AutoInstallJava::emitFailed);
+    connect(m_current_task.get(), &Task::failed, this, [this, wantedJavaPath](const QString& reason) {
+        // Don't always hard-error when we're checking for an update, since we can proceed with the currently installed Java version
+        if (m_shouldCheckForUpdate && QFileInfo::exists(wantedJavaPath)) {
+            emit logLine(tr("Unable to check for Java updates: %1").arg(reason), MessageLevel::Warning);
+            setJavaPathFromPartial();
+        } else {
+            emitFailed(reason);
+        }
+    });
     connect(m_current_task.get(), &Task::progress, this, &AutoInstallJava::setProgress);
     connect(m_current_task.get(), &Task::stepProgress, this, &AutoInstallJava::propagateStepProgress);
     connect(m_current_task.get(), &Task::status, this, &AutoInstallJava::setStatus);
@@ -131,7 +171,7 @@ void AutoInstallJava::executeTask()
 
 void AutoInstallJava::setJavaPath(QString path)
 {
-    auto settings = m_instance->settings();
+    auto* settings = m_instance->settings();
     settings->set("OverrideJavaLocation", true);
     settings->set("JavaPath", path);
     settings->set("AutomaticJava", true);
@@ -141,7 +181,7 @@ void AutoInstallJava::setJavaPath(QString path)
 
 void AutoInstallJava::setJavaPathFromPartial()
 {
-    auto packProfile = m_instance->getPackProfile();
+    auto* packProfile = m_instance->getPackProfile();
     auto javaName = packProfile->getProfile()->getCompatibleJavaName();
     QDir javaDir(APPLICATION->javaPath());
     // just checking if the executable is there should suffice
@@ -156,23 +196,40 @@ void AutoInstallJava::setJavaPathFromPartial()
                      MessageLevel::Warning);
         emitSucceeded();
     }
-    return;
 }
 
 void AutoInstallJava::downloadJava(Meta::Version::Ptr version, QString javaName)
 {
     auto runtimes = version->data()->runtimes;
-    for (auto java : runtimes) {
+    for (const auto& java : runtimes) {
         if (java->runtimeOS == m_supported_arch && java->name() == javaName) {
             QDir javaDir(APPLICATION->javaPath());
-            auto final_path = javaDir.absoluteFilePath(java->m_name);
-            auto deletePath = [final_path] { FS::deletePath(final_path); };
+            auto finalPath = javaDir.absoluteFilePath(java->m_name);
+            auto deletePath = [finalPath] { FS::deletePath(finalPath); };
+
+            if (m_shouldCheckForUpdate && QFileInfo::exists(finalPath)) {
+                const auto hashes = Json::toMap(APPLICATION->settings()->get("AutomaticJavaHashes").toString());
+                const auto hash = hashes.value(java->m_name).toString();
+                // No update available
+                if (hash == java->checksumHash) {
+                    setJavaPathFromPartial();
+                    return;
+                }
+
+                if (hash.isEmpty()) {
+                    emit logLine(tr("Unable to determine hash of current Java installation. Updating to latest"), MessageLevel::Launcher);
+                } else {
+                    emit logLine(tr("Updating to the latest build of Java version %1").arg(java->version.toString()),
+                                 MessageLevel::Launcher);
+                }
+            }
+
             switch (java->downloadType) {
                 case Java::DownloadType::Manifest:
-                    m_current_task = makeShared<Java::ManifestDownloadTask>(java->url, final_path, java->checksumType, java->checksumHash);
+                    m_current_task = makeShared<Java::ManifestDownloadTask>(java->url, finalPath, java->checksumType, java->checksumHash);
                     break;
                 case Java::DownloadType::Archive:
-                    m_current_task = makeShared<Java::ArchiveDownloadTask>(java->url, final_path, java->checksumType, java->checksumHash);
+                    m_current_task = makeShared<Java::ArchiveDownloadTask>(java->url, finalPath, java->checksumType, java->checksumHash);
                     break;
                 case Java::DownloadType::Unknown:
                     deletePath();
@@ -182,15 +239,20 @@ void AutoInstallJava::downloadJava(Meta::Version::Ptr version, QString javaName)
 #if defined(Q_OS_MACOS)
             auto seq = makeShared<SequentialTask>(tr("Install Java"));
             seq->addTask(m_current_task);
-            seq->addTask(makeShared<Java::SymlinkTask>(final_path));
+            seq->addTask(makeShared<Java::SymlinkTask>(finalPath));
             m_current_task = seq;
 #endif
-            connect(m_current_task.get(), &Task::failed, this, [this, deletePath](QString reason) {
+            connect(m_current_task.get(), &Task::failed, this, [this, deletePath](const QString& reason) {
                 deletePath();
                 emitFailed(reason);
             });
             connect(m_current_task.get(), &Task::aborted, this, deletePath);
-            connect(m_current_task.get(), &Task::succeeded, this, &AutoInstallJava::setJavaPathFromPartial);
+            connect(m_current_task.get(), &Task::succeeded, this, [this, name = java->m_name, hash = java->checksumHash] {
+                auto hashes = Json::toMap(APPLICATION->settings()->get("AutomaticJavaHashes").toString());
+                hashes[name] = hash;
+                APPLICATION->settings()->set("AutomaticJavaHashes", Json::fromMap(hashes));
+                setJavaPathFromPartial();
+            });
             connect(m_current_task.get(), &Task::failed, this, &AutoInstallJava::tryNextMajorJava);
             connect(m_current_task.get(), &Task::progress, this, &AutoInstallJava::setProgress);
             connect(m_current_task.get(), &Task::stepProgress, this, &AutoInstallJava::propagateStepProgress);
@@ -205,10 +267,11 @@ void AutoInstallJava::downloadJava(Meta::Version::Ptr version, QString javaName)
 
 void AutoInstallJava::tryNextMajorJava()
 {
-    if (!isRunning())
+    if (!isRunning()) {
         return;
+    }
     auto versionList = APPLICATION->metadataIndex()->get("net.minecraft.java");
-    auto packProfile = m_instance->getPackProfile();
+    auto* packProfile = m_instance->getPackProfile();
     auto wantedJavaName = packProfile->getProfile()->getCompatibleJavaName();
     auto majorJavaVersions = packProfile->getProfile()->getCompatibleJavaMajors();
     if (m_majorJavaVersionIndex >= majorJavaVersions.length()) {

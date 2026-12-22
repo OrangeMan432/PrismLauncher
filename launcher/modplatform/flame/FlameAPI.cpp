@@ -8,6 +8,7 @@
 #include "BuildConfig.h"
 
 #include "Application.h"
+#include "FlamePackIndex.h"
 #include "Json.h"
 #include "modplatform/ModIndex.h"
 #include "net/ApiRequest.h"
@@ -63,37 +64,6 @@ QString FlameAPI::getModFileChangelog(int modId, int fileId)
     lock.exec();
 
     return changelog;
-}
-
-QString FlameAPI::getModDescription(int modId)
-{
-    QEventLoop lock;
-    QString description;
-
-    auto netJob = makeShared<NetJob>(QString("Flame::ModDescription"), APPLICATION->network());
-    auto [action, response] =
-        Net::ApiRequest::makeByteArray(QString(BuildConfig.FLAME_BASE_URL + "/mods/%1/description").arg(QString::number(modId)));
-    netJob->addNetAction(action);
-
-    QObject::connect(netJob.get(), &NetJob::succeeded, netJob.get(), [&netJob, response, &description] {
-        auto doc = Json::requireDocument(*response, "Flame::ModDescription");
-        if (!doc) {
-            qWarning() << "Error while parsing JSON response from Flame::ModDescription:" << doc.error();
-            qWarning() << *response;
-
-            netJob->failed(doc.error());
-            return;
-        }
-
-        description = doc->object()["data"].toString();
-    });
-
-    QObject::connect(netJob.get(), &NetJob::finished, &lock, &QEventLoop::quit);
-
-    netJob->start();
-    lock.exec();
-
-    return description;
 }
 
 std::pair<Task::Ptr, QByteArray*> FlameAPI::getProjects(QStringList addonIds) const
@@ -166,16 +136,14 @@ QList<ResourceAPI::SortingMethod> FlameAPI::getSortingMethods() const
              { .index = 7, .name = "Category", .readableName = QObject::tr("Sort by Category") },
              { .index = 8, .name = "GameVersion", .readableName = QObject::tr("Sort by Game Version") } };
 }
-
 namespace {
 const auto g_classIDMappings = std::array{
     std::pair{ ModPlatform::ResourceType::Mod, 6 },        std::pair{ ModPlatform::ResourceType::ResourcePack, 12 },
     std::pair{ ModPlatform::ResourceType::World, 17 },     std::pair{ ModPlatform::ResourceType::ShaderPack, 6552 },
     std::pair{ ModPlatform::ResourceType::Modpack, 4471 }, std::pair{ ModPlatform::ResourceType::DataPack, 6945 },
 };
-}
 
-int FlameAPI::getClassId(ModPlatform::ResourceType type)
+int getClassId(ModPlatform::ResourceType type)
 {
     for (auto&& [e, classId] : g_classIDMappings) {
         if (e == type) {
@@ -184,6 +152,141 @@ int FlameAPI::getClassId(ModPlatform::ResourceType type)
     }
     return 0;
 }
+
+int getMappedModLoader(ModLoaderType loader)
+{
+    // https://docs.curseforge.com/rest-api/#tocS_ModLoaderType
+    // NOTE: Cauldron and LiteLoader filters don't seem to be of any use
+    switch (loader.value()) {
+        case ModLoaderType::Forge:
+            return 1;
+        case ModLoaderType::Fabric:
+            return 4;
+        case ModLoaderType::Quilt:
+            return 5;
+        case ModLoaderType::NeoForge:
+            return 6;
+        default:
+            break;  // not supported
+    }
+    return 0;
+}
+
+QStringList getModLoaderStrings(const QSet<ModLoaderType>& types)
+{
+    QStringList l;
+    for (const auto& type : types) {
+        const int id = getMappedModLoader(type);
+        if (id != 0) {
+            l.append(QString::number(id));
+        }
+    }
+    return l;
+}
+
+QString getModLoaderFilters(const QSet<ModLoaderType>& types)
+{
+    return "[" + getModLoaderStrings(types).join(',') + "]";
+}
+
+}  // namespace
+
+bool FlameAPI::supportsModLoader(ModLoaderType type) const
+{
+    return getMappedModLoader(type) != 0;
+}
+
+Net::RPC::Spec<ModPlatform::IndexedPack> FlameAPI::getProject(const QString& id) const
+{
+    // https://docs.curseforge.com/rest-api/#get-mod
+    return { { .url = QUrl(BuildConfig.FLAME_BASE_URL + "/mods/" + id) }, [id](const auto& response) -> Result<ModPlatform::IndexedPack> {
+                ModPlatform::IndexedPack pack = { .addonId = id };
+                TRY(Json::requireObject(response)
+                        .and_then([](const auto& v) { return Json::requireObject(v, "data"); })
+                        .and_then([&pack](const auto& v) { return Flame::Parse::loadIndexedPack(pack, v); }))
+                return pack;
+            } };
+}
+
+std::optional<Net::RPC::Spec<bool>> FlameAPI::getProjectExtra(ModPlatform::IndexedPack& pack) const
+{
+    // https://docs.curseforge.com/rest-api/#get-mod-description
+    auto url = QString(BuildConfig.FLAME_BASE_URL + "/mods/%1/description").arg(pack.addonId.toString());
+    return { { { .url = QUrl(url) }, [&pack](const auto& response) -> Result<bool> {
+                  TRY_INTO(auto doc, Json::requireDocument(response, "Flame::ModDescription"))
+                  pack.extraData.body = doc.object()["data"].toString();
+
+                  if (!pack.extraData.issuesUrl.isEmpty() || !pack.extraData.sourceUrl.isEmpty() || !pack.extraData.wikiUrl.isEmpty() ||
+                      !pack.extraData.body.isEmpty()) {
+                      pack.extraDataLoaded = true;
+                  }
+                  return true;
+              } } };
+}
+
+Net::RPC::Spec<QList<ModPlatform::IndexedPack>> FlameAPI::searchProjects(const SearchArgs& args) const
+{
+    // https://docs.curseforge.com/rest-api/#search-mods
+    auto url = searchProjectsURL(args);
+    return { { .url = url }, [](const auto& response) -> Result<QList<ModPlatform::IndexedPack>> {
+                QList<ModPlatform::IndexedPack> newList;
+                TRY_INTO(auto doc, Json::requireDocument(response, "Flame project search")
+                                       .and_then([](const auto& v) { return Json::requireObject(v); })
+                                       .and_then([](const auto& v) { return Json::requireArray(v, "data"); }))
+
+                for (auto packRaw : doc) {
+                    auto packObj = packRaw.toObject();
+
+                    ModPlatform::IndexedPack pack;
+                    TRY(Flame::Parse::loadIndexedPack(pack, packObj))
+                    newList << pack;
+                }
+                return newList;
+            } };
+}
+
+std::optional<QString> FlameAPI::getDependencyURL(const DependencySearchArgs& args) const
+{
+    auto addonId = args.dependency.addonId.toString();
+    auto url = QString(BuildConfig.FLAME_BASE_URL + "/mods/%1/files?pageSize=10000&gameVersion=%2").arg(addonId, args.mcVersion.toString());
+    if (args.loader.size() == 1) {
+        int mappedModLoader = getMappedModLoader(*args.loader.begin());
+        url += QString("&modLoaderType=%1").arg(mappedModLoader);
+    }
+    return url;
+}
+
+QUrl FlameAPI::searchProjectsURL(const SearchArgs& args)
+{
+    QStringList getArguments;
+    getArguments.append(QString("classId=%1").arg(getClassId(args.type)));
+    getArguments.append(QString("index=%1").arg(args.offset));
+    getArguments.append(QString("pageSize=%1").arg(ResourceAPI::SearchPageSize));
+    if (args.search.has_value()) {
+        getArguments.append(QString("searchFilter=%1").arg(args.search.value()));
+    }
+    if (args.sorting.has_value()) {
+        getArguments.append(QString("sortField=%1").arg(args.sorting.value().index));
+    }
+    getArguments.append("sortOrder=desc");
+    if (!args.loaders.isEmpty()) {
+        auto loaders = args.loaders;
+        loaders.remove(ModLoaderType::DataPack);
+        if (!loaders.isEmpty()) {
+            getArguments.append(QString("modLoaderTypes=%1").arg(getModLoaderFilters(loaders)));
+        }
+    }
+    if (args.categoryIds.has_value() && !args.categoryIds->empty()) {
+        getArguments.append(QString("categoryIds=[%1]").arg(args.categoryIds->join(",")));
+    }
+
+    if (args.versions.has_value() && !args.versions.value().empty()) {
+        getArguments.append(QString("gameVersion=%1").arg(args.versions.value().front().toString()));
+    }
+
+    return BuildConfig.FLAME_BASE_URL + "/mods/search?gameId=432&" + getArguments.join('&');
+}
+
 ModPlatform::ResourceType FlameAPI::getResourceType(int classId)
 {
     for (auto&& [type, c] : g_classIDMappings) {
@@ -192,6 +295,22 @@ ModPlatform::ResourceType FlameAPI::getResourceType(int classId)
         }
     }
     return ModPlatform::ResourceType::Unknown;
+}
+
+std::optional<QString> FlameAPI::getVersionsURL(const VersionSearchArgs& args) const
+{
+    auto addonId = args.pack->addonId.toString();
+    QString url = QString(BuildConfig.FLAME_BASE_URL + "/mods/%1/files?pageSize=10000").arg(addonId);
+
+    if (args.mcVersions.has_value()) {
+        url += QString("&gameVersion=%1").arg(args.mcVersions.value().front().toString());
+    }
+
+    if (args.loaders.size() == 1 && *args.loaders.begin() != ModLoaderType::DataPack) {
+        int mappedModLoader = getMappedModLoader(*args.loaders.begin());
+        url += QString("&modLoaderType=%1").arg(mappedModLoader);
+    }
+    return url;
 }
 
 std::pair<Task::Ptr, QByteArray*> FlameAPI::getCategories(ModPlatform::ResourceType type)
@@ -232,12 +351,11 @@ QList<ModPlatform::Category> FlameAPI::loadModCategories(const QByteArray& respo
 };
 
 std::optional<ModPlatform::IndexedVersion> FlameAPI::getLatestVersion(const QList<ModPlatform::IndexedVersion>& versions,
-                                                                      const QList<ModPlatform::ModLoaderType>& instanceLoaders,
-                                                                      ModPlatform::ModLoaderTypes fallback,
+                                                                      const QSet<ModLoaderType>& instanceLoaders,
+                                                                      const QSet<ModLoaderType>& fallback,
                                                                       bool checkLoaders,
                                                                       std::vector<ModPlatform::IndexedVersionType> releaseTypes)
 {
-    static const auto s_noLoader = ModPlatform::ModLoaderType(0);
     if (!checkLoaders) {
         std::optional<ModPlatform::IndexedVersion> ver;
         for (const auto& fileTmp : versions) {
@@ -250,8 +368,8 @@ std::optional<ModPlatform::IndexedVersion> FlameAPI::getLatestVersion(const QLis
         }
         return ver;
     }
-    QHash<ModPlatform::ModLoaderType, ModPlatform::IndexedVersion> bestMatch;
-    auto checkVersion = [&bestMatch](const ModPlatform::IndexedVersion& version, const ModPlatform::ModLoaderType& loader) {
+    QHash<ModLoaderType, ModPlatform::IndexedVersion> bestMatch;
+    auto checkVersion = [&bestMatch](const ModPlatform::IndexedVersion& version, const ModLoaderType& loader) {
         if (bestMatch.contains(loader)) {
             auto best = bestMatch.value(loader);
             if (version.date > best.date) {
@@ -265,31 +383,43 @@ std::optional<ModPlatform::IndexedVersion> FlameAPI::getLatestVersion(const QLis
         if (!releaseTypes.empty() && !std::ranges::contains(releaseTypes, fileTmp.versionType)) {
             continue;
         }
-        auto loaders = ModPlatform::modLoaderTypesToList(fileTmp.loaders);
-        if (loaders.isEmpty()) {
-            checkVersion(fileTmp, s_noLoader);
+        if (fileTmp.loaders.isEmpty()) {
+            checkVersion(fileTmp, ModLoaderType::Invalid);
         } else {
-            for (auto loader : loaders) {
+            for (auto loader : fileTmp.loaders) {
                 checkVersion(fileTmp, loader);
             }
         }
     }
     // edge case: mod has installed for forge but the instance is fabric => fabric version will be prioritizated on update
-    auto currentLoaders = instanceLoaders + ModPlatform::modLoaderTypesToList(fallback);
-    currentLoaders.append(s_noLoader);  // add a fallback in case the versions do not define a loader
-
-    for (auto loader : currentLoaders) {
-        if (bestMatch.contains(loader)) {
-            auto bestForLoader = bestMatch.value(loader);
-            // awkward case where the mod has only two loaders and one of them is not specified
-            if (loader != s_noLoader && bestMatch.contains(s_noLoader) && bestMatch.size() == 2) {
-                auto bestForNoLoader = bestMatch.value(s_noLoader);
-                if (bestForNoLoader.date > bestForLoader.date) {
-                    return bestForNoLoader;
-                }
-            }
-            return bestForLoader;
+    QList<ModLoaderType> currentLoaders;
+    for (const auto loader : ModLoaderType::all()) {
+        if (instanceLoaders.contains(loader)) {
+            currentLoaders.append(loader);
         }
     }
+    for (const auto loader : ModLoaderType::all()) {
+        if (fallback.contains(loader)) {
+            currentLoaders.append(loader);
+        }
+    }
+    currentLoaders.append(ModLoaderType::Invalid);  // add a fallback in case the versions do not define a loader
+
+    for (const auto loader : currentLoaders) {
+        if (!bestMatch.contains(loader)) {
+            continue;
+        }
+
+        auto bestForLoader = bestMatch.value(loader);
+        // awkward case where the mod has only two loaders and one of them is not specified
+        if (loader.isValid() && bestMatch.contains(ModLoaderType::Invalid) && bestMatch.size() == 2) {
+            auto bestForNoLoader = bestMatch.value(ModLoaderType::Invalid);
+            if (bestForNoLoader.date > bestForLoader.date) {
+                return bestForNoLoader;
+            }
+        }
+        return bestForLoader;
+    }
+
     return {};
 }

@@ -60,6 +60,8 @@
 
 #include <QDebug>
 #include <QFileInfo>
+#include <algorithm>
+#include <expected>
 #include <utility>
 
 #include "HardwareInfo.h"
@@ -188,10 +190,7 @@ void FlameCreationTask::executeTask()
 
                     oldFiles.remove(file.key());
                     filesIterator = files.erase(filesIterator);
-
-                    if (filesIterator != files.begin()) {
-                        filesIterator--;
-                    }
+                    continue;
                 }
             }
 
@@ -215,26 +214,25 @@ void FlameCreationTask::executeTask()
             fileIds.append(QString::number(file.fileId));
         }
 
+        if (fileIds.isEmpty()) {
+            createInst();
+            return;
+        }
+
         auto [job, rawResponse] = FlameAPI::getFiles(fileIds);
 
         connect(job.get(), &Task::succeeded, this,
                 [this, rawResponse, fileIds, oldInstDir, oldFiles, oldMinecraftDir, createInst]() mutable {
                     // Parse the API response
-                    auto doc = Json::requireObject(*rawResponse).and_then([fileIds](const auto& v) -> Result<QJsonArray> {
-                        if (fileIds.size() == 1) {
-                            TRY_INTO(const auto& obj, Json::requireObject(v, "data", "data"))
-                            return { { obj } };
-                        }
-                        return Json::requireArray(v, "data");
-                    });
-                    if (!doc) {
-                        qWarning() << "Error while parsing JSON response from Flame files task:" << doc.error();
-                        qWarning() << *rawResponse;
-                        return;
-                    }
+                    auto process = [&] -> Result<> {
+                        TRY_INTO(auto doc, Json::requireObject(*rawResponse).and_then([fileIds](const auto& v) -> Result<QJsonArray> {
+                            if (fileIds.size() == 1 && v["data"].isObject()) {
+                                return { { v["data"].toObject() } };
+                            }
+                            return Json::requireArray(v, "data");
+                        }))
 
-                    for (auto entry : doc.value()) {
-                        auto parse = [&entry, &oldFiles] -> Result<> {
+                        for (auto entry : doc) {
                             TRY_INTO(const auto& entryObj, Json::requireObject(entry))
 
                             Flame::File file;
@@ -242,22 +240,25 @@ void FlameCreationTask::executeTask()
                             TRY_INTO(file.version, FlameMod::loadIndexedPackVersion(entryObj))
                             TRY_INTO(const auto& id, Json::requireInteger(entryObj, "id"))
                             oldFiles.insert(id, file);
-                            return {};
-                        };
-                        if (auto res = parse(); !res) {
-                            qCritical() << res.error();
-                            break;
-                        }
-                    }
-
-                    // Delete the files
-                    for (const auto& file : oldFiles) {
-                        if (file.version.fileName.isEmpty() || file.targetFolder.isEmpty()) {
-                            continue;
                         }
 
-                        const QString relativePath(FS::PathCombine(file.targetFolder, file.version.fileName));
-                        scheduleToDelete(m_parent, oldMinecraftDir, relativePath, true);
+                        // Delete the files
+                        for (const auto& file : oldFiles) {
+                            if (file.version.fileName.isEmpty() || file.targetFolder.isEmpty()) {
+                                continue;
+                            }
+
+                            const QString relativePath(FS::PathCombine(file.targetFolder, file.version.fileName));
+                            scheduleToDelete(m_parent, oldMinecraftDir, relativePath, true);
+                        }
+
+                        createInst();
+                        return {};
+                    };
+
+                    if (const auto result = process(); !result) {
+                        emitFailed(tr("Failed to parse fetched old files: %1").arg(result.error()));
+                        return;
                     }
 
                     createInst();
@@ -281,60 +282,30 @@ void FlameCreationTask::executeTask()
                                       "be duplicated. Do you want to continue?"));
 }
 
-QString FlameCreationTask::getVersionForLoader(const QString& uid,
-                                               const QString& loaderType,
-                                               const QString& loaderVersion,
-                                               const QString& mcVersion)
+Result<QString> FlameCreationTask::pickLoaderVersion(const Meta::VersionList::Ptr& vlist)
 {
-    if (loaderVersion == "recommended") {
-        auto vlist = APPLICATION->metadataIndex()->get(uid);
-        if (!vlist) {
-            emitFailed(tr("Failed to get local metadata index for %1").arg(uid));
-            return {};
+    // Only called when the loader version is "recommended", so the list is needed.
+    for (const auto& version : vlist->versions()) {
+        // first recommended build we find, we use.
+        if (!version->isRecommended()) {
+            continue;
         }
+        auto reqs = version->requiredSet();
 
-        if (!vlist->isLoaded()) {
-            QEventLoop loadVersionLoop;
-            auto task = vlist->getLoadTask();
-            connect(task.get(), &Task::finished, &loadVersionLoop, &QEventLoop::quit);
-            if (!task->isRunning()) {
-                task->start();
-            }
-
-            loadVersionLoop.exec();
-        }
-
-        for (const auto& version : vlist->versions()) {
-            // first recommended build we find, we use.
-            if (!version->isRecommended()) {
+        // filter by minecraft version, if the loader depends on a certain version.
+        // not all mod loaders depend on a given Minecraft version, so we won't do this
+        // filtering for those loaders.
+        if (m_loaderType == ModLoaderType::Forge || m_loaderType == ModLoaderType::NeoForge) {
+            auto iter = std::ranges::find_if(
+                reqs, [this](const Meta::Require& req) { return req.uid == "net.minecraft" && req.equalsVersion == m_mcVersion; });
+            if (iter == reqs.end()) {
                 continue;
             }
-            auto reqs = version->requiredSet();
-
-            // filter by minecraft version, if the loader depends on a certain version.
-            // not all mod loaders depend on a given Minecraft version, so we won't do this
-            // filtering for those loaders.
-            if (loaderType == "forge" || loaderType == "neoforge") {
-                auto iter = std::find_if(reqs.begin(), reqs.end(), [mcVersion](const Meta::Require& req) {
-                    return req.uid == "net.minecraft" && req.equalsVersion == mcVersion;
-                });
-                if (iter == reqs.end()) {
-                    continue;
-                }
-            }
-            return version->descriptor();
         }
-
-        emitFailed(tr("Failed to find version for %1 loader").arg(loaderType));
-        return {};
+        return version->descriptor();
     }
 
-    if (loaderVersion.isEmpty()) {
-        emitFailed(tr("No loader version set for modpack!"));
-        return {};
-    }
-
-    return loaderVersion;
+    return std::unexpected(tr("No matching version was found."));
 }
 
 void FlameCreationTask::setManagedPack(BaseInstance* instance)
@@ -419,36 +390,35 @@ void FlameCreationTask::createInstance()
         return;
     }
 
-    QString loaderType;
-    QString loaderUid;
+    ModLoaderType selectedLoader{};
     QString loaderVersion;
 
     for (auto& loader : m_pack.minecraft.modLoaders) {
         auto id = loader.id;
-        if (id.startsWith("neoforge-")) {
-            id.remove("neoforge-");
-            if (id.startsWith("1.20.1-")) {
-                id.remove("1.20.1-");  // this is a mess for curseforge
-            }
-            loaderType = "neoforge";
-            loaderUid = "net.neoforged";
-        } else if (id.startsWith("forge-")) {
-            id.remove("forge-");
-            loaderType = "forge";
-            loaderUid = "net.minecraftforge";
-        } else if (id.startsWith("fabric-")) {
-            id.remove("fabric-");
-            loaderType = "fabric";
-            loaderUid = "net.fabricmc.fabric-loader";
-        } else if (id.startsWith("quilt-")) {
-            id.remove("quilt-");
-            loaderType = "quilt";
-            loaderUid = "org.quiltmc.quilt-loader";
-        } else {
-            logWarning(tr("Unknown mod loader in manifest: %1").arg(id));
+        auto sep = id.indexOf('-');
+
+        const char* unknownMsg = QT_TR_NOOP("Unknown mod loader in manifest: %1");
+
+        if (sep == -1) {
+            logWarning(tr(unknownMsg).arg(id));
             continue;
         }
-        loaderVersion = id;
+
+        const auto loaderTypeStr = loader.id.left(sep);
+        const auto loaderType = ModLoaderType::fromString(loaderTypeStr);
+        if (!loaderType.isValid()) {
+            logWarning(tr(unknownMsg).arg(id));
+            continue;
+        }
+
+        selectedLoader = loaderType;
+        loaderVersion = loader.id.mid(sep + 1);
+        if (selectedLoader == ModLoaderType::NeoForge) {
+            const QString optionalPrefix = "1.20.1-";
+            if (loaderVersion.startsWith(optionalPrefix)) {
+                loaderVersion.remove(0, optionalPrefix.length());
+            }
+        }
     }
 
     QString configPath = FS::PathCombine(m_stagingPath, "instance.cfg");
@@ -466,12 +436,79 @@ void FlameCreationTask::createInstance()
     auto* components = m_newInstance->getPackProfile();
     components->buildingFromScratch();
     components->setComponentVersion("net.minecraft", mcVersion, true);
-    if (!loaderType.isEmpty()) {
-        auto version = getVersionForLoader(loaderUid, loaderType, loaderVersion, mcVersion);
-        if (version.isEmpty()) {  // because there are more info in getVersionForLoader the emitFailed is trigered inside it
+
+    m_loaderType = selectedLoader;
+    if (m_loaderType.isValid()) {
+        if (const auto componentId = m_loaderType.componentId()) {
+            m_loaderUid = *componentId;
+        } else {
+            logWarning(tr("Cannot install unsupported loader: %1").arg(m_loaderType.displayName()));
+        }
+    }
+    m_loaderVersion = std::move(loaderVersion);
+    m_mcVersion = std::move(mcVersion);
+
+    if (m_loaderUid.isEmpty()) {
+        continueCreateInstance({});
+        return;
+    }
+
+    if (m_loaderVersion != "recommended") {
+        // The pack pins the loader version, so no metadata lookup is needed.
+        if (m_loaderVersion.isEmpty()) {
+            emitFailed(tr("No loader version set for modpack!"));
             return;
         }
-        components->setComponentVersion(loaderUid, version);
+        continueCreateInstance(m_loaderVersion);
+        return;
+    }
+
+    auto vlist = APPLICATION->metadataIndex()->get(m_loaderUid);
+    if (!vlist) {
+        emitFailed(tr("Failed to get local metadata index for %1").arg(m_loaderUid));
+        return;
+    }
+
+    if (vlist->isLoaded()) {
+        onLoaderListLoaded();
+        return;
+    }
+
+    setStatus(tr("Loading mod loader metadata..."));
+    auto task = vlist->getLoadTask();
+    connect(task.get(), &Task::succeeded, this, &FlameCreationTask::onLoaderListLoaded);
+    connect(task.get(), &Task::failed, this, &FlameCreationTask::emitFailed);
+    connect(task.get(), &Task::aborted, this, &FlameCreationTask::emitAborted);
+    propagateFromOther(task.get());
+    task->start();
+}
+
+void FlameCreationTask::onLoaderListLoaded()
+{
+    if (!isRunning()) {
+        return;
+    }
+
+    auto vlist = APPLICATION->metadataIndex()->get(m_loaderUid);
+    if (!vlist || !vlist->isLoaded()) {
+        emitFailed(tr("Failed to get local metadata index for %1").arg(m_loaderUid));
+        return;
+    }
+
+    auto version = pickLoaderVersion(vlist);
+    if (!version) {
+        emitFailed(tr("Failed to find version for %1 loader: %2").arg(m_loaderType.displayName(), version.error()));
+        return;
+    }
+
+    continueCreateInstance(*version);
+}
+
+void FlameCreationTask::continueCreateInstance(const QString& loaderVersion)
+{
+    SettingsObject::Lock lock(m_newInstance->settings());
+    if (!m_loaderUid.isEmpty() && !loaderVersion.isEmpty()) {
+        m_newInstance->getPackProfile()->setComponentVersion(m_loaderUid, loaderVersion);
     }
 
     if (m_instIcon != "default") {
@@ -626,11 +663,17 @@ void FlameCreationTask::setupDownloadJob()
         }
 
         relpath = FS::PathCombine(m_rootPath, relpath);
-        auto path = FS::PathCombine(m_stagingPath, relpath);
+        auto path = FS::getSafePathInRoot(m_stagingPath, relpath);
+        if (!path) {
+            emitFailed(tr("The modpack is trying to download a file outside of the instance folder (%1). This is a security risk and isn't "
+                          "allowed.")
+                           .arg(relpath));
+            return;
+        }
 
         if (!result.version.downloadUrl.isEmpty()) {
-            qDebug() << "Will download" << result.version.downloadUrl << "to" << path;
-            auto dl = Net::ApiRequest::makeFile(result.version.downloadUrl, path);
+            qDebug() << "Will download" << result.version.downloadUrl << "to" << *path;
+            auto dl = Net::ApiRequest::makeFile(result.version.downloadUrl, *path);
             m_filesJob->addNetAction(dl);
         }
     }
@@ -698,6 +741,7 @@ void FlameCreationTask::validateOtherResources()
 {
     qDebug() << "Validating whether other resources are in the right place";
     QStringList zipMods;
+    bool hasDataPacks = false;
     for (const auto& [fileName, targetFolder] : m_otherResources) {
         qDebug() << "Checking" << fileName << "...";
         auto localPath = FS::PathCombine(m_stagingPath, m_rootPath, targetFolder, fileName);
@@ -732,6 +776,10 @@ void FlameCreationTask::validateOtherResources()
         QFileInfo localFileInfo(localPath);
         auto type = ResourceUtils::identify(localFileInfo);
 
+        if (targetFolder == "datapacks" && type == ModPlatform::ResourceType::ResourcePack) {
+            type = ModPlatform::ResourceType::DataPack;
+        }
+
         QString worldPath;
 
         switch (type) {
@@ -747,6 +795,7 @@ void FlameCreationTask::validateOtherResources()
                 break;
             case ModPlatform::ResourceType::DataPack:
                 validatePath(fileName, targetFolder, "datapacks");
+                hasDataPacks = true;
                 break;
             case ModPlatform::ResourceType::ShaderPack:
                 // in theory flame API can't do this but who knows, that *may* change ?
@@ -763,6 +812,9 @@ void FlameCreationTask::validateOtherResources()
                 qDebug() << "Can't Identify" << fileName << "at" << localPath << ", leaving it where it is.";
                 break;
         }
+    }
+    if (hasDataPacks) {
+        m_newInstance->settings()->set("GlobalDataPacksEnabled", true);
     }
     // TODO make this work with other sorts of resource
     auto task = makeShared<ConcurrentTask>("CreateModMetadata", APPLICATION->settings()->get("NumberOfConcurrentTasks").toInt());

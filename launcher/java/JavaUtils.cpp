@@ -39,19 +39,18 @@
 #include <QStringList>
 
 #include <settings/Setting.h>
+#include <settings/SettingsObject.h>
 
 #include <QDebug>
 #include "Application.h"
 #include "BuildConfig.h"
 #include "FileSystem.h"
+#include "Json.h"
 #include "java/JavaInstallList.h"
 #include "java/JavaUtils.h"
 
 #ifdef Q_OS_WIN
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#endif
 #endif
 
 #define IBUS "@im=ibus"
@@ -363,7 +362,7 @@ QList<QString> JavaUtils::FindJavaPaths()
     return candidates;
 }
 
-#elif defined(Q_OS_MAC)
+#elif defined(Q_OS_MACOS)
 QList<QString> JavaUtils::FindJavaPaths()
 {
     QList<QString> javas;

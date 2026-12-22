@@ -6,8 +6,6 @@ project(application)
 
 set(CORE_SOURCES
     # LOGIC - Base classes and infrastructure
-    BaseInstaller.h
-    BaseInstaller.cpp
     BaseVersionList.h
     BaseVersionList.cpp
     InstanceList.h
@@ -36,7 +34,6 @@ set(CORE_SOURCES
     archive/ExtractZipTask.h
     StringUtils.h
     StringUtils.cpp
-    QVariantUtils.h
     RuntimeContext.h
     PSaveFile.h
     EnumWrapper.h
@@ -70,6 +67,7 @@ set(CORE_SOURCES
     FileSystem.cpp
 
     Result.h
+    Handle.h
 
     # RW lock protected map
     RWStorage.h
@@ -89,15 +87,9 @@ set(CORE_SOURCES
     Version.h
     Version.cpp
 
-    # A Recursive file system watcher
-    RecursiveFileSystemWatcher.h
-    RecursiveFileSystemWatcher.cpp
-
     # Time
     MMCTime.h
     MMCTime.cpp
-
-    MTPixmapCache.h
 
     # Assertion helper
     AssertHelpers.h
@@ -314,6 +306,8 @@ set(MINECRAFT_SOURCES
     minecraft/WorldList.cpp
     minecraft/WorldTasks.h
     minecraft/WorldTasks.cpp
+    minecraft/ModLoaderType.h
+    minecraft/ModLoaderType.cpp
 
     minecraft/mod/MetadataHandler.h
     minecraft/mod/Mod.h
@@ -489,6 +483,8 @@ set(API_SOURCES
 
     modplatform/flame/FlameAPI.h
     modplatform/flame/FlameAPI.cpp
+    modplatform/flame/FlamePackIndex.h
+    modplatform/flame/FlamePackIndex.cpp
     modplatform/modrinth/ModrinthAPI.h
     modplatform/modrinth/ModrinthAPI.cpp
     modplatform/helpers/HashUtils.h
@@ -646,7 +642,6 @@ set(PRISMUPDATER_SOURCES
     ui/dialogs/ProgressDialog.h
     ui/widgets/SubTaskProgressBar.h
     ui/widgets/SubTaskProgressBar.cpp
-
 )
 
 if(WIN32)
@@ -811,16 +806,20 @@ SET(LAUNCHER_SOURCES
     logs/AnonymizeLog.h
 
     # GUI - windows
-    ui/GuiUtil.h
-    ui/GuiUtil.cpp
     ui/MainWindow.h
     ui/MainWindow.cpp
     ui/InstanceWindow.h
     ui/InstanceWindow.cpp
     ui/ViewLogWindow.h
     ui/ViewLogWindow.cpp
+
+    # GUI - utilities
+    ui/GuiUtil.h
+    ui/GuiUtil.cpp
     ui/ToolTipFilter.h
     ui/ToolTipFilter.cpp
+    ui/MultiDecorationItemDelegate.h
+    ui/MultiDecorationItemDelegate.cpp
 
     # FIXME: maybe find a better home for this.
     FileIgnoreProxy.cpp
@@ -1108,8 +1107,6 @@ SET(LAUNCHER_SOURCES
     ui/widgets/IconLabel.h
     ui/widgets/JavaWizardWidget.cpp
     ui/widgets/JavaWizardWidget.h
-    ui/widgets/LabeledToolButton.cpp
-    ui/widgets/LabeledToolButton.h
     ui/widgets/LanguageSelectionWidget.cpp
     ui/widgets/LanguageSelectionWidget.h
     ui/widgets/LogView.cpp
@@ -1118,8 +1115,6 @@ SET(LAUNCHER_SOURCES
     ui/widgets/InfoFrame.h
     ui/widgets/ModFilterWidget.cpp
     ui/widgets/ModFilterWidget.h
-    ui/widgets/ModListView.cpp
-    ui/widgets/ModListView.h
     ui/widgets/PageContainer.cpp
     ui/widgets/PageContainer.h
     ui/widgets/PageContainer_p.h
@@ -1145,6 +1140,8 @@ SET(LAUNCHER_SOURCES
     ui/widgets/MinecraftSettingsWidget.cpp
     ui/widgets/JavaSettingsWidget.h
     ui/widgets/JavaSettingsWidget.cpp
+    ui/widgets/EditableLabel.h
+    ui/widgets/EditableLabel.cpp
 
     # GUI - instance group view
     ui/instanceview/InstanceProxyModel.cpp
@@ -1202,8 +1199,6 @@ qt_add_resources(LAUNCHER_RESOURCES
     resources/pe_blue/pe_blue.qrc
     resources/breeze_dark/breeze_dark.qrc
     resources/breeze_light/breeze_light.qrc
-    resources/OSX/OSX.qrc
-    resources/iOS/iOS.qrc
     resources/flat/flat.qrc
     resources/flat_white/flat_white.qrc
     resources/documents/documents.qrc
@@ -1245,7 +1240,35 @@ target_link_libraries(Launcher_logic
     qdcss
     BuildConfig
     Qt${QT_VERSION_MAJOR}::Widgets
+    # Required for WinRT
+    $<$<STREQUAL:${CMAKE_SYSTEM_NAME},Windows>:WindowsApp>
 )
+
+# MinGW has three main methods of getting WinRT headers:
+# - Finding and using a pre-installed Windows SDK
+# - MSYS2
+# - VCPKG
+# Actually finding the Windows SDK on a given system is annoying. It's also annoying to install, as it'd be separate from a standalone MinGW toolchain. Thus, we don't exactly support it outside of MSVC
+# MSYS2 will put the headers in the standard system directory when installed, so we don't need special handling and obviously support it
+# VCPKG uses a custom CMake config file. That's what we're handling here
+if(MINGW)
+    include(CMakePushCheckState)
+    include(CheckIncludeFileCXX)
+
+    # Why doesn't CMake have an arg for this...............
+    cmake_push_check_state()
+    set(CMAKE_REQUIRED_QUIET TRUE)
+    check_include_file_cxx("winrt/base.h" HAVE_WINRT)
+    cmake_pop_check_state()
+
+    # The core assumption is that if the include already exists, we're probably on MSYS2
+    if(NOT HAVE_WINRT)
+        # Otherwise a generic env with VCPKG (or poorly configured MSYS2 :< )
+        find_package(cppwinrt CONFIG REQUIRED)
+        set(USE_VCPKG_WINRT TRUE)
+        target_link_libraries(Launcher_logic Microsoft::CppWinRT)
+    endif()
+endif()
 
 if(TARGET PkgConfig::libqrencode)
     target_link_libraries(Launcher_logic PkgConfig::libqrencode)
@@ -1316,6 +1339,10 @@ if(APPLE)
 endif()
 
 add_executable(${Launcher_Name} MACOSX_BUNDLE WIN32 main.cpp ${LAUNCHER_RCS})
+target_link_options(${Launcher_Name} PRIVATE
+    # /MANIFEST:NO disables generating a manifest file, we instead provide our own
+    $<$<STREQUAL:${CMAKE_CXX_COMPILER_FRONTEND_VARIANT},MSVC>:/MANIFEST:NO>
+)
 
 if(${Launcher_USE_PCH})
     target_precompile_headers(${Launcher_Name} REUSE_FROM Launcher_logic)
@@ -1365,6 +1392,9 @@ if(Launcher_BUILD_UPDATER)
         Qt${QT_VERSION_MAJOR}::Network
         ${Launcher_QT_LIBS}
         cmark::cmark
+        # Required for WinRT
+        $<$<STREQUAL:${CMAKE_SYSTEM_NAME},Windows>:WindowsApp>
+        $<$<BOOL:${USE_VCPKG_WINRT}>:Microsoft::CppWinRT>
     )
     if(TARGET PkgConfig::libarchive)
         target_link_libraries(prism_updater_logic PkgConfig::libarchive)
@@ -1417,6 +1447,9 @@ if(WIN32 OR (DEFINED Launcher_BUILD_FILELINKER AND Launcher_BUILD_FILELINKER))
         Qt${QT_VERSION_MAJOR}::Network
         # Qt${QT_VERSION_MAJOR}::Concurrent
         ${Launcher_QT_LIBS}
+        # Required for WinRT
+        $<$<STREQUAL:${CMAKE_SYSTEM_NAME},Windows>:WindowsApp>
+        $<$<BOOL:${USE_VCPKG_WINRT}>:Microsoft::CppWinRT>
     )
 
     add_executable("${Launcher_Name}_filelink" WIN32 filelink/filelink_main.cpp)
@@ -1463,26 +1496,38 @@ if (UNIX AND APPLE AND Launcher_ENABLE_UPDATER)
 endif()
 
 # Set basic compiler warning/error flags for all targets
-get_property(Launcher_TARGETS DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY BUILDSYSTEM_TARGETS)
+get_directory_property(Launcher_TARGETS BUILDSYSTEM_TARGETS)
 foreach(target ${Launcher_TARGETS})
-    message(STATUS "Enabling all warnings as errors for target '${target}'")
-    if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-        target_compile_options(${target} PRIVATE /W4 /WX /permissive-)
+    # TODO: Fix unused parameter warnings (/wd4100, -Wno-unused-parameter, etc)
+    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        target_compile_options(${target} PRIVATE
+            /W4 /permissive- /wd4100
+            $<$<STREQUAL:${CMAKE_CXX_COMPILER_ID},Clang>:-Wno-missing-field-initializers -Wno-missing-designated-field-initializers>
+        )
+        # /STACK sets the stack reserve size, ATL's pack list needs 3-4 MiB as of November 2022, provide 8 MiB
+        target_link_options(${target} PRIVATE /STACK:8388608)
     else()
-        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(${target} PRIVATE
+            -Wall -Wextra -Wpedantic -Wno-unused-parameter -Wno-missing-field-initializers
+        )
     endif()
+
+    # Wrangle in windows.h and its nastiness
+    # https://learn.microsoft.com/en-us/windows/win32/winprog/using-the-windows-headers
+    target_compile_definitions(${target} PRIVATE
+        $<$<STREQUAL:${CMAKE_SYSTEM_NAME},Windows>:WIN32_LEAN_AND_MEAN NOGDI NOMINMAX WINRT_LEAN_AND_MEAN>
+    )
 endforeach()
 
-# Disable some warnings in main launcher target due to being present in a lot of places. TODO: Fix them.
-if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-    target_compile_options(Launcher_logic PRIVATE /wd4100) # C4100 - unused parameter
-    target_compile_options(${Launcher_Name} PRIVATE /wd4100) # C4100 - unused parameter
-else()
-    # sfinae-incomplete is a new GCC warning and triggers in Qt headers
-    # no-unknown-warning-option so that compilers that don't have sfinae-incomplete don't error
-    target_compile_options(Launcher_logic PRIVATE -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unknown-warning-option -Wno-sfinae-incomplete)
-    target_compile_options(${Launcher_Name} PRIVATE -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unknown-warning-option -Wno-sfinae-incomplete)
+set_target_properties(${Launcher_TARGETS} PROPERTIES COMPILE_WARNING_AS_ERROR ${Launcher_WARNING_AS_ERROR})
+
+# NOTE: Universal macOS builds (i.e., `CMAKE_OSX_ARCHITECTURES="x86_64;arm64") emit benign warnings for duplicate libraries
+# lld-link on Windows fails warns with `found both wWinMain and WinMain; using latter`
+# TODO: Maybe fix this...?
+if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR (MSVC AND (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_LINKER_TYPE STREQUAL "LLD"))))
+    set_target_properties(${Launcher_TARGETS} PROPERTIES LINK_WARNING_AS_ERROR ${Launcher_WARNING_AS_ERROR})
 endif()
+
 
 #### The bundle mess! ####
 # Bundle utilities are used to complete packages for different platforms - they add all the libraries that would otherwise be missing on the target system.
@@ -1543,7 +1588,7 @@ if(WIN32 OR (UNIX AND APPLE))
     # Add qtlogging.ini as a config file
     install(
         FILES "qtlogging.ini"
-        DESTINATION ${CMAKE_INSTALL_PREFIX}/${RESOURCES_DEST_DIR}
+        DESTINATION ${RESOURCES_DEST_DIR}
         COMPONENT bundle
     )
 endif()

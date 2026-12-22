@@ -194,12 +194,12 @@ void Request::onProgress(qint64 bytesReceived, qint64 bytesTotal)
     auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
     auto bytesReceivedSince = bytesReceived - m_lastProgressBytes;
     auto dlSpeedBps = static_cast<double>(bytesReceivedSince) / static_cast<double>(elapsedMs.count()) * 1000;
-    auto remainingTimeS = static_cast<double>(bytesTotal - bytesReceived) / dlSpeedBps;
+    auto remainingTimeS =  static_cast<double>(bytesTotal - bytesReceived) / dlSpeedBps;
 
     //: Current amount of bytes downloaded, out of the total amount of bytes in the download
     QString dlProgress = tr("%1 / %2")
-                             .arg(StringUtils::humanReadableFileSize(static_cast<double>(bytesReceived)))
-                             .arg(StringUtils::humanReadableFileSize(static_cast<double>(bytesTotal)));
+                             .arg(StringUtils::humanReadableFileSize(bytesReceived))
+                             .arg(StringUtils::humanReadableFileSize(bytesTotal));
 
     QString dlSpeedStr;
     if (elapsedMs.count() > 0) {
@@ -340,7 +340,6 @@ void Request::handleAutoRetry(int64_t delay)
     m_retryCount++;
     if (delay > 60 || m_retryCount > 4) {
         /* 1 minute is too long to wait for retry, fail for now */
-        m_state = State::Failed;
         auto retryAfter = QDateTime::currentDateTime().addSecs(delay);
         emitFailed(tr("Request Rate Limited for %n second(s): Retry After %1", "seconds", static_cast<int>(delay))
                        .arg(retryAfter.toLocalTime().toString(QLocale::system().dateTimeFormat(QLocale::ShortFormat))));

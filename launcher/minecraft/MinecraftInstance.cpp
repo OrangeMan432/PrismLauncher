@@ -78,10 +78,12 @@
 
 #include "icons/IconList.h"
 
+#include "mod/Mod.h"
 #include "mod/ModFolderModel.h"
 #include "mod/ResourcePackFolderModel.h"
 #include "mod/ShaderPackFolderModel.h"
 #include "mod/TexturePackFolderModel.h"
+#include "mod/DataPackFolderModel.h"
 
 #include "WorldList.h"
 
@@ -96,6 +98,7 @@
 #include <QScreen>
 #include <QStandardPaths>
 #include <QWindow>
+#include <memory>
 
 #ifdef Q_OS_LINUX
 #include "LibraryUtils.h"
@@ -170,7 +173,7 @@ class OrSetting : public Setting {
 MinecraftInstance::MinecraftInstance(SettingsObject* globalSettings, std::unique_ptr<SettingsObject> settings, const QString& rootDir)
     : BaseInstance(globalSettings, std::move(settings), rootDir)
 {
-    m_components.reset(new PackProfile(this));
+    m_components = std::make_unique<PackProfile>(this);
 }
 
 MinecraftInstance::~MinecraftInstance() {}
@@ -214,7 +217,6 @@ void MinecraftInstance::loadSpecificSettings()
         auto memorySetting = m_settings->registerSetting("OverrideMemory", false);
         m_settings->registerOverride(global_settings->getSetting("MinMemAlloc"), memorySetting);
         m_settings->registerOverride(global_settings->getSetting("MaxMemAlloc"), memorySetting);
-        m_settings->registerOverride(global_settings->getSetting("PermGen"), memorySetting);
         m_settings->registerOverride(global_settings->getSetting("LowMemWarning"), memorySetting);
 
         // Native library workarounds
@@ -414,11 +416,6 @@ QString MinecraftInstance::modsRoot() const
     return FS::PathCombine(gameRoot(), "mods");
 }
 
-QString MinecraftInstance::modsCacheLocation() const
-{
-    return FS::PathCombine(instanceRoot(), "mods.cache");
-}
-
 QString MinecraftInstance::coreModsDir() const
 {
     return FS::PathCombine(gameRoot(), "coremods");
@@ -484,11 +481,6 @@ QDir MinecraftInstance::jarmodsPath() const
     return QDir(jarModsDir());
 }
 
-QDir MinecraftInstance::versionsPath() const
-{
-    return QDir::current().absoluteFilePath("versions");
-}
-
 QStringList MinecraftInstance::getClassPath()
 {
     QStringList jars, nativeJars;
@@ -521,7 +513,7 @@ static QString replaceTokensIn(const QString& text, const QMap<QString, QString>
     int lastCapturedEnd = 0;
     while (i.hasNext()) {
         QRegularExpressionMatch match = i.next();
-        result.append(text.mid(lastCapturedEnd, match.capturedStart()));
+        result.append(text.mid(lastCapturedEnd, match.capturedStart() - lastCapturedEnd));
         QString key = match.captured(1);
         auto iter = with.find(key);
         if (iter != with.end()) {
@@ -601,20 +593,18 @@ QStringList MinecraftInstance::javaArguments()
 {
     QStringList args;
 
-    args << "-Duser.language=en";
-
     // custom args go first. we want to override them if we have our own here.
     args.append(extraArguments());
 
     // OSX dock icon and name
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
     args << "-Xdock:icon=icon.png";
     args << QString("-Xdock:name=\"%1\"").arg(windowTitle());
 #endif
     auto traits_ = traits();
     // HACK: fix issues on macOS with 1.13 snapshots
     // NOTE: Oracle Java option. if there are alternate jvm implementations, this would be the place to customize this for them
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
     if (traits_.contains("FirstThreadOnMacOS")) {
         args << QString("-XstartOnFirstThread");
     }
@@ -647,15 +637,7 @@ QStringList MinecraftInstance::javaArguments()
         args << QString("-Xmx%1m").arg(min);
     }
 
-    // No PermGen in newer java.
     JavaVersion javaVersion = getJavaVersion();
-    if (javaVersion.requiresPermGen()) {
-        auto permgen = settings()->get("PermGen").toInt();
-        if (permgen != 64) {
-            args << QString("-XX:PermSize=%1m").arg(permgen);
-        }
-    }
-
     if (javaVersion.isModular() && shouldApplyOnlineFixes())
         // allow reflective access to java.net - required by the skin fix
         args << "--add-opens" << "java.base/java.net=ALL-UNNAMED";
@@ -942,15 +924,15 @@ QStringList MinecraftInstance::verboseDescription(AuthSessionPtr session, Minecr
             out << QString("%1:").arg(label);
             auto modList = model.allMods();
             std::sort(modList.begin(), modList.end(), [](auto a, auto b) {
-                auto aName = a->fileinfo().completeBaseName();
-                auto bName = b->fileinfo().completeBaseName();
+                auto aName = a->fileinfo().fileName();
+                auto bName = b->fileinfo().fileName();
                 return aName.localeAwareCompare(bName) < 0;
             });
             for (auto mod : modList) {
                 if (mod->enabled()) {
-                    out << u8"  [✔] " + mod->fileinfo().completeBaseName();
+                    out << u8"  [✔] " + mod->fileinfo().fileName();
                 } else {
-                    out << u8"  [✘] " + mod->fileinfo().completeBaseName() + " (disabled)";
+                    out << u8"  [✘] " + mod->fileinfo().fileName() + " (disabled)";
                 }
             }
             out << emptyLine;
@@ -1092,6 +1074,12 @@ QMap<QString, QString> MinecraftInstance::makeProfileVarMapping(std::shared_ptr<
 
     result["library_directory"] = APPLICATION->metacache()->getBasePath("libraries");
 
+#ifdef Q_OS_WIN
+    result["classpath_separator"] = ";";
+#else
+    result["classpath_separator"] = ":";
+#endif
+
     return result;
 }
 
@@ -1212,13 +1200,6 @@ LaunchTask* MinecraftInstance::createLaunchTask(AuthSessionPtr session, Minecraf
         process->appendStep(makeShared<VerifyJavaInstall>(pptr));
     }
 
-    // run pre-launch command if that's needed
-    if (!getPreLaunchCommand().isEmpty()) {
-        auto step = makeShared<LaunchCommand>(pptr, getPreLaunchCommand(), tr("Pre-Launch"));
-        step->setWorkingDirectory(gameRoot());
-        process->appendStep(step);
-    }
-
     // if we aren't in offline mode
     if (session->launchMode != LaunchMode::Offline) {
         process->appendStep(makeShared<ClaimAccount>(pptr, session));
@@ -1242,6 +1223,13 @@ LaunchTask* MinecraftInstance::createLaunchTask(AuthSessionPtr session, Minecraf
     // make sure we have enough RAM, warn the user if we don't
     {
         process->appendStep(makeShared<EnsureAvailableMemory>(pptr, this));
+    }
+
+    // run pre-launch command if that's needed
+    if (!getPreLaunchCommand().isEmpty()) {
+        auto step = makeShared<LaunchCommand>(pptr, getPreLaunchCommand(), tr("Pre-Launch"));
+        step->setWorkingDirectory(gameRoot());
+        process->appendStep(step);
     }
 
     // print some instance info here...
@@ -1294,7 +1282,7 @@ ModFolderModel* MinecraftInstance::loaderModList()
 {
     if (!m_loader_mod_list) {
         bool is_indexed = !APPLICATION->settings()->get("ModMetadataDisabled").toBool();
-        m_loader_mod_list.reset(new ModFolderModel(modsRoot(), this, is_indexed, true));
+        m_loader_mod_list.reset(new ModFolderModel(modsRoot(), this, is_indexed, true, "mods"));
     }
     return m_loader_mod_list.get();
 }
@@ -1303,7 +1291,7 @@ ModFolderModel* MinecraftInstance::coreModList()
 {
     if (!m_core_mod_list) {
         bool is_indexed = !APPLICATION->settings()->get("ModMetadataDisabled").toBool();
-        m_core_mod_list.reset(new ModFolderModel(coreModsDir(), this, is_indexed, true));
+        m_core_mod_list.reset(new ModFolderModel(coreModsDir(), this, is_indexed, true, "coremods"));
     }
     return m_core_mod_list.get();
 }
@@ -1312,7 +1300,7 @@ ModFolderModel* MinecraftInstance::nilModList()
 {
     if (!m_nil_mod_list) {
         bool is_indexed = !APPLICATION->settings()->get("ModMetadataDisabled").toBool();
-        m_nil_mod_list.reset(new ModFolderModel(nilModsDir(), this, is_indexed, false));
+        m_nil_mod_list.reset(new ModFolderModel(nilModsDir(), this, is_indexed, false, "nilmods"));
     }
     return m_nil_mod_list.get();
 }

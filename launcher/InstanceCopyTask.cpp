@@ -9,15 +9,14 @@
 #include "tasks/Task.h"
 
 InstanceCopyTask::InstanceCopyTask(BaseInstance* origInstance, const InstanceCopyPrefs& prefs)
+    : m_origInstance(origInstance)
+    , m_keepPlaytime(prefs.keepPlaytime)
+    , m_useLinks(prefs.useSymLinks)
+    , m_useHardLinks(prefs.linkRecursively && prefs.useHardLinks)
+    , m_copySaves(prefs.linkRecursively && prefs.dontLinkSaves && prefs.copySaves)
+    , m_linkRecursively(prefs.linkRecursively)
+    , m_useClone(prefs.useClone)
 {
-    m_origInstance = origInstance;
-    m_keepPlaytime = prefs.isKeepPlaytimeEnabled();
-    m_useLinks = prefs.isUseSymLinksEnabled();
-    m_linkRecursively = prefs.isLinkRecursivelyEnabled();
-    m_useHardLinks = prefs.isLinkRecursivelyEnabled() && prefs.isUseHardLinksEnabled();
-    m_copySaves = prefs.isLinkRecursivelyEnabled() && prefs.isDontLinkSavesEnabled() && prefs.isCopySavesEnabled();
-    m_useClone = prefs.isUseCloneEnabled();
-
     QString filters = prefs.getSelectedFiltersAsRegex();
     if (m_useLinks || m_useHardLinks) {
         if (!filters.isEmpty())
@@ -87,31 +86,13 @@ void InstanceCopyTask::executeTask()
 
                     qDebug() << "attempting to run with privelage";
 
-                    QEventLoop loop;
-                    bool got_priv_results = false;
-
-                    connect(&folderLink, &FS::create_link::finishedPrivileged, this, [&got_priv_results, &loop](bool gotResults) {
-                        if (!gotResults) {
-                            qDebug() << "Privileged run exited without results!";
-                        }
-                        got_priv_results = gotResults;
-                        loop.quit();
-                    });
-                    folderLink.runPrivileged();
-
-                    loop.exec();  // wait for the finished signal
-
-                    for (auto result : folderLink.getResults()) {
-                        if (result.err_value != 0) {
-                            there_were_errors = true;
-                        }
-                    }
+                    bool linked = folderLink.runPrivilegedAndWait();
 
                     if (savesCopy) {
-                        there_were_errors |= !(*savesCopy)();
+                        linked &= (*savesCopy)();
                     }
 
-                    return got_priv_results && !there_were_errors;
+                    return linked;
                 }
 #else
                 qDebug() << "Link Failed!" << folderLink.getOSError().value() << folderLink.getOSError().message().c_str();

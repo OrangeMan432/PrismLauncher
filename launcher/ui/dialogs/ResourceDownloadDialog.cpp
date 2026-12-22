@@ -113,9 +113,9 @@ void ResourceDownloadDialog::reject()
     auto selected = getTasks();
     if (selected.count() > 0) {
         auto reply = CustomMessageBox::selectable(this, tr("Confirmation Needed"),
-                                                  tr("You have %1 selected resources.\n"
-                                                     "Are you sure you want to close this dialog?")
-                                                      .arg(selected.count()),
+                                                  tr("You have %n selected resources.\n"
+                                                     "Are you sure you want to close this dialog?",
+                                                     "", selected.count()),
                                                   QMessageBox::Question, QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
                          ->exec();
         if (reply != QMessageBox::Yes) {
@@ -181,13 +181,15 @@ void ResourceDownloadDialog::confirm()
                 warnings = task->warnings();
             }
             if (warnings.count()) {
-                CustomMessageBox::selectable(this, tr("Warnings"), warnings.join('\n'), QMessageBox::Warning)->exec();
+                CustomMessageBox::selectable(this, tr("Warnings"), warnings.join('\n') + "\nThe mod may not work correctly without it.",
+                                             QMessageBox::Warning)
+                    ->exec();
             }
         });
 
         // Check for updates
         ProgressDialog progressDialog(this);
-        progressDialog.setSkipButton(true, tr("Abort"));
+        progressDialog.showSkipButton();
         progressDialog.setWindowTitle(tr("Checking for dependencies..."));
         auto ret = progressDialog.execWithTask(task.get());
 
@@ -388,14 +390,15 @@ ResourceDownloadDialog* ResourceDownloadDialog::createMod(QWidget* parent,
         }
     }
 
-    auto loaders = instance->getPackProfile()->getSupportedModLoaders().value_or(ModPlatform::ModLoaderTypes(0));
+    auto loaders = instance->getPackProfile()->getSupportedModLoaders();
 
-    if (ModrinthAPI::validateModLoaders(loaders)) {
+    if (std::ranges::any_of(loaders, [](const ModLoaderType loader) { return ModrinthAPI::get().supportsModLoader(loader); })) {
         auto* page = Modrinth::createModPage(dialog, *instance);
         page->setSuppressInitialSearch(suppressInitialSearch);
         pages.append(page);
     }
-    if (APPLICATION->capabilities() & Application::SupportsFlame && FlameAPI::validateModLoaders(loaders)) {
+    if (APPLICATION->capabilities() & Application::SupportsFlame &&
+        std::ranges::any_of(loaders, [](const ModLoaderType loader) { return FlameAPI::get().supportsModLoader(loader); })) {
         auto* flamePage = Flame::createModPage(dialog, *instance);
         flamePage->setSuppressInitialSearch(suppressInitialSearch);
         pages.append(flamePage);

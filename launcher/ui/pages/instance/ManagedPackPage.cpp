@@ -10,7 +10,9 @@
 #include "modplatform/ModIndex.h"
 #include "ui_ManagedPackPage.h"
 
+#include <QAbstractItemView>
 #include <QFileDialog>
+#include <QInputDialog>
 #include <memory>
 
 #include "Application.h"
@@ -24,7 +26,7 @@
 #include "ui/dialogs/CustomMessageBox.h"
 #include "ui/dialogs/ProgressDialog.h"
 
-ManagedPackPage* ManagedPackPage::createPage(BaseInstance* inst, const QString& type, QWidget* parent)
+ManagedPackPage* ManagedPackPage::createPage(MinecraftInstance* inst, const QString& type, QWidget* parent)
 {
     if (type == "modrinth") {
         return new ModrinthManagedPackPage(inst, nullptr, parent);
@@ -36,7 +38,7 @@ ManagedPackPage* ManagedPackPage::createPage(BaseInstance* inst, const QString& 
     return new GenericManagedPackPage(inst, nullptr, parent);
 }
 
-ManagedPackPage::ManagedPackPage(BaseInstance* inst, InstanceWindow* instanceWindow, QWidget* parent)
+ManagedPackPage::ManagedPackPage(MinecraftInstance* inst, InstanceWindow* instanceWindow, QWidget* parent)
     : QWidget(parent), m_instanceWindow(instanceWindow), ui(new Ui::ManagedPackPage), m_inst(inst)
 {
     Q_ASSERT(inst);
@@ -71,6 +73,8 @@ ManagedPackPage::ManagedPackPage(BaseInstance* inst, InstanceWindow* instanceWin
 
     connect(ui->urlLine, &QLineEdit::textChanged, this,
             [this](const QString& text) { m_inst->settings()->set("ManagedPackURL", text.trimmed()); });
+
+    connect(ui->updateFromUrlButton, &QPushButton::clicked, this, &ManagedPackPage::updateFromUrl);
 }
 
 ManagedPackPage::~ManagedPackPage()
@@ -86,6 +90,8 @@ void ManagedPackPage::openedImpl()
         ui->packOrigin->hide();
         ui->packOriginLabel->hide();
         ui->versionsComboBox->hide();
+        // the URL line edit already covers this for local packs
+        ui->updateFromUrlButton->hide();
         ui->updateToVersionLabel->setText(tr("URL:"));
         ui->updateButton->setText(tr("Update Pack"));
         ui->updateButton->setDisabled(false);
@@ -156,7 +162,7 @@ bool ManagedPackPage::runUpdateTask(InstanceTask* task)
     });
 
     ProgressDialog loadDialog(this);
-    loadDialog.setSkipButton(true, tr("Abort"));
+    loadDialog.showSkipButton();
     loadDialog.execWithTask(wrappedTask.get());
 
     return wrappedTask->wasSuccessful();
@@ -186,7 +192,7 @@ void ManagedPackPage::setFailState()
     ui->reloadButton->setVisible(true);
 }
 
-ModrinthManagedPackPage::ModrinthManagedPackPage(BaseInstance* inst, InstanceWindow* instanceWindow, QWidget* parent)
+ModrinthManagedPackPage::ModrinthManagedPackPage(MinecraftInstance* inst, InstanceWindow* instanceWindow, QWidget* parent)
     : ManagedPackPage(inst, instanceWindow, parent)
 {
     Q_ASSERT(inst->isManagedPack());
@@ -280,6 +286,7 @@ void ManagedPackPage::onUpdateTaskCompleted(bool didSucceed) const
     if (didSucceed) {
         if (m_instanceWindow != nullptr) {
             m_instanceWindow->close();
+            APPLICATION->showInstanceWindow(m_inst, "managed_pack");
         }
 
         CustomMessageBox::selectable(nullptr, tr("Update Successful"),
@@ -324,7 +331,7 @@ void ModrinthManagedPackPage::updateFromFile()
 }
 
 // FLAME
-FlameManagedPackPage::FlameManagedPackPage(BaseInstance* inst, InstanceWindow* instanceWindow, QWidget* parent)
+FlameManagedPackPage::FlameManagedPackPage(MinecraftInstance* inst, InstanceWindow* instanceWindow, QWidget* parent)
     : ManagedPackPage(inst, instanceWindow, parent)
 {
     Q_ASSERT(inst->isManagedPack());
@@ -440,7 +447,7 @@ void FlameManagedPackPage::update()
     }
     auto version = m_pack.versions.at(index);
 
-    updatePack(version.downloadUrl, true, version.fileId.toString());
+    updatePack(version.downloadUrl, true, version.fileId.toString(), version.version);
 }
 
 void FlameManagedPackPage::updateFromFile()
@@ -453,10 +460,29 @@ void FlameManagedPackPage::updateFromFile()
     updatePack(output, false);
 }
 
+void ManagedPackPage::updateFromUrl()
+{
+    bool ok = false;
+    auto input = QInputDialog::getText(this, tr("Update from URL"), tr("Enter the download URL of the modpack file:"), QLineEdit::Normal,
+                                       QString(), &ok)
+                     .trimmed();
+    if (!ok || input.isEmpty()) {
+        return;
+    }
+
+    auto url = QUrl::fromUserInput(input);
+    if (!url.isValid() || (url.scheme() != "http" && url.scheme() != "https")) {
+        CustomMessageBox::selectable(this, tr("Invalid URL"), tr("Please enter a valid HTTP(S) URL."), QMessageBox::Critical)->show();
+        return;
+    }
+
+    updatePack(url, false);
+}
+
 void ManagedPackPage::updatePack(const QUrl& url, bool trusted, const QString& versionID, const QString& versionName)
 {
     QString confirmMessage;
-    if (versionID.isEmpty()) {
+    if (versionName.isEmpty()) {
         confirmMessage =
             tr("You are about to update the modpack to a new version.\n"
                "Irreversible changes may be made to the instance's files.\n"
@@ -467,7 +493,7 @@ void ManagedPackPage::updatePack(const QUrl& url, bool trusted, const QString& v
                             "Irreversible changes may be made to the instance's files.\n"
                             "As such, it is strongly recommended to create a backup copy of the instance.\n\n"
                             "Are you sure?")
-                             .arg(versionName);
+                             .arg(!versionName.isEmpty() ? versionName : versionID);
     }
 
     auto response = CustomMessageBox::selectable(this, tr("Confirm Update"), confirmMessage, QMessageBox::Warning,

@@ -256,6 +256,8 @@ class create_link : public QObject {
     void runPrivileged() { runPrivileged(QString()); }
     void runPrivileged(const QString& offset);
 
+    bool runPrivilegedAndWait(const QString& offset = QString());
+
     QList<LinkResult> getResults() const { return m_pathResults; }
 
    signals:
@@ -285,6 +287,7 @@ class create_link : public QObject {
     int m_linked{};
     bool m_debug = false;
     std::error_code m_osErr;
+    bool m_gotPrivilegedResults = false;
 
     QLocalServer m_linkServer;
 };
@@ -299,8 +302,12 @@ bool move(const QString& source, const QString& dest);
 
 /**
  * Delete a folder recursively
+ *
+ * @deprecated Use deleteRecursively instead
  */
 bool deletePath(QString path);
+
+Result<> deleteRecursively(QString path);
 
 /**
  * Delete a folder's contents recursively but not the folder itself.
@@ -366,6 +373,11 @@ QString RemoveInvalidFilenameChars(QString string, QChar replaceWith = '-');
 QString RemoveInvalidPathChars(QString string, QChar replaceWith = '-');
 
 QString DirNameFromString(const QString& string, const QStringList& inDirs = { "." });
+
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+// "Safely" quote the CLI arguments for use in a desktop shortcut
+QString quoteShortcutArgs(const QStringList& args);
+#endif
 
 /// Checks if the a given Path contains "!"
 bool checkProblemticPathJava(const QDir& folder);
@@ -585,5 +597,7 @@ QString getPathNameInLocal8bit(const QString& file);
 #endif
 
 QString getUniqueResourceName(const QString& filePath);
+
+Result<QString> getSafePathInRoot(const QString& basePath, const QString& entryName);
 
 }  // namespace FS

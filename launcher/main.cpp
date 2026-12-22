@@ -33,6 +33,7 @@
  *      limitations under the License.
  */
 
+#include <QPixmapCache>
 #include <iostream>
 
 #include "Application.h"
@@ -47,6 +48,8 @@ int main(int argc, char* argv[])
     // used on Windows to attach the standard IO streams
     console::WindowsConsoleGuard _consoleGuard;
 #endif
+
+    QPixmapCache::setCacheLimit(1024 * 20);
 
     // initialize Qt
     Application app(argc, argv);
@@ -64,8 +67,6 @@ int main(int argc, char* argv[])
             Q_INIT_RESOURCE(pe_colored);
             Q_INIT_RESOURCE(breeze_dark);
             Q_INIT_RESOURCE(breeze_light);
-            Q_INIT_RESOURCE(OSX);
-            Q_INIT_RESOURCE(iOS);
             Q_INIT_RESOURCE(flat);
             Q_INIT_RESOURCE(flat_white);
 

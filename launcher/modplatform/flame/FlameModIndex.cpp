@@ -7,73 +7,6 @@
 #include "modplatform/ModIndex.h"
 #include "modplatform/flame/FlameAPI.h"
 
-Result<> FlameMod::loadIndexedPack(ModPlatform::IndexedPack& pack, const QJsonObject& obj)
-{
-    TRY_INTO(pack.addonId, Json::requireInteger(obj, "id"))
-    pack.provider = ModPlatform::ResourceProvider::FLAME;
-    TRY_INTO(pack.name, Json::requireString(obj, "name"))
-    TRY_INTO(pack.slug, Json::requireString(obj, "slug"))
-    pack.websiteUrl = obj["links"].toObject()["websiteUrl"].toString("");
-    pack.description = obj["summary"].toString("");
-
-    QJsonObject logo = obj["logo"].toObject();
-    pack.logoName = logo["title"].toString();
-    pack.logoUrl = logo["thumbnailUrl"].toString();
-    if (pack.logoUrl.isEmpty()) {
-        pack.logoUrl = logo["url"].toString();
-    }
-
-    auto authors = obj["authors"].toArray();
-    if (!authors.isEmpty()) {
-        pack.authors.clear();
-        for (auto authorIter : authors) {
-            TRY_INTO(const auto& author, Json::requireObject(authorIter))
-            ModPlatform::ModpackAuthor packAuthor;
-            TRY_INTO(packAuthor.name, Json::requireString(author, "name"))
-            TRY_INTO(packAuthor.url, Json::requireString(author, "url"))
-            pack.authors.append(packAuthor);
-        }
-    }
-
-    pack.resourceType = FlameAPI::getResourceType(obj["classId"].toInt(0));
-    pack.extraDataLoaded = false;
-    loadURLs(pack, obj);
-    return {};
-}
-
-void FlameMod::loadURLs(ModPlatform::IndexedPack& pack, const QJsonObject& obj)
-{
-    auto linksObj = obj["links"].toObject();
-
-    pack.extraData.issuesUrl = linksObj["issuesUrl"].toString();
-    if (pack.extraData.issuesUrl.endsWith('/')) {
-        pack.extraData.issuesUrl.chop(1);
-    }
-
-    pack.extraData.sourceUrl = linksObj["sourceUrl"].toString();
-    if (pack.extraData.sourceUrl.endsWith('/')) {
-        pack.extraData.sourceUrl.chop(1);
-    }
-
-    pack.extraData.wikiUrl = linksObj["wikiUrl"].toString();
-    if (pack.extraData.wikiUrl.endsWith('/')) {
-        pack.extraData.wikiUrl.chop(1);
-    }
-
-    if (!pack.extraData.body.isEmpty()) {
-        pack.extraDataLoaded = true;
-    }
-}
-
-void FlameMod::loadBody(ModPlatform::IndexedPack& pack)
-{
-    pack.extraData.body = FlameAPI::getModDescription(pack.addonId.toInt());
-
-    if (!pack.extraData.issuesUrl.isEmpty() || !pack.extraData.sourceUrl.isEmpty() || !pack.extraData.wikiUrl.isEmpty()) {
-        pack.extraDataLoaded = true;
-    }
-}
-
 namespace {
 QString enumToString(int hashAlgorithm)
 {
@@ -123,27 +56,30 @@ Result<ModPlatform::IndexedVersion> FlameMod::loadIndexedPackVersion(const QJson
 
         if (str.contains('.')) {
             file.mcVersion.append(str);
+            continue;
         }
 
-        file.side = ModPlatform::SideType::NoSide;
-        if (auto loader = str.toLower(); loader == "neoforge") {
-            file.loaders |= ModPlatform::NeoForge;
-        } else if (loader == "forge") {
-            file.loaders |= ModPlatform::Forge;
-        } else if (loader == "cauldron") {
-            file.loaders |= ModPlatform::Cauldron;
-        } else if (loader == "liteloader") {
-            file.loaders |= ModPlatform::LiteLoader;
-        } else if (loader == "fabric") {
-            file.loaders |= ModPlatform::Fabric;
-        } else if (loader == "quilt") {
-            file.loaders |= ModPlatform::Quilt;
-        } else if (loader == "server" || loader == "client") {
-            if (!file.side.isValid()) {
-                file.side = ModPlatform::SideType::fromString(loader);
-            } else if (file.side != ModPlatform::SideType::fromString(loader)) {
+        if (str == "Client") {
+            if (file.side == ModPlatform::SideType::ServerSide) {
                 file.side = ModPlatform::SideType::UniversalSide;
+            } else {
+                file.side = ModPlatform::SideType::ClientSide;
             }
+            continue;
+        }
+        if (str == "Server") {
+            if (file.side == ModPlatform::SideType::ClientSide) {
+                file.side = ModPlatform::SideType::UniversalSide;
+            } else {
+                file.side = ModPlatform::SideType::ServerSide;
+            }
+            continue;
+        }
+
+        const auto loader = ModLoaderType::fromString(str.toLower());
+        if (loader != ModLoaderType::Invalid) {
+            file.loaders.insert(loader);
+            continue;
         }
     }
 

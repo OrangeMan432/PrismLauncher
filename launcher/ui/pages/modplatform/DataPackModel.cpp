@@ -6,6 +6,9 @@
 #include "DataPackModel.h"
 
 #include <QMessageBox>
+#include <utility>
+
+#include "minecraft/ModLoaderType.h"
 
 namespace ResourceDownload {
 
@@ -13,7 +16,7 @@ DataPackResourceModel::DataPackResourceModel(ResourceFolderModel* resourceList,
                                              const ResourceAPI* api,
                                              QString debugName,
                                              QString metaEntryBase)
-    : ResourceModel(resourceList, api), m_debugName(debugName + " (Model)"), m_metaEntryBase(metaEntryBase)
+    : ResourceModel(resourceList, api), m_debugName(debugName + " (Model)"), m_metaEntryBase(std::move(metaEntryBase))
 {}
 
 /******** Make data requests ********/
@@ -25,19 +28,13 @@ ResourceAPI::SearchArgs DataPackResourceModel::createSearchArguments()
              .offset = m_nextSearchOffset,
              .search = m_searchTerm,
              .sorting = sort,
-             .loaders = ModPlatform::ModLoaderType::DataPack };
+             .loaders = { ModLoaderType::DataPack } };
 }
 
 ResourceAPI::VersionSearchArgs DataPackResourceModel::createVersionsArguments(const QModelIndex& entry)
 {
     auto pack = m_packs[entry.row()];
-    return { .pack = pack, .mcVersions = {}, .loaders = ModPlatform::ModLoaderType::DataPack };
-}
-
-ResourceAPI::ProjectInfoArgs DataPackResourceModel::createInfoArguments(const QModelIndex& entry)
-{
-    auto pack = m_packs[entry.row()];
-    return { pack };
+    return { .pack = pack, .mcVersions = {}, .loaders = { ModLoaderType::DataPack } };
 }
 
 void DataPackResourceModel::searchWithTerm(const QString& term, unsigned int sort)

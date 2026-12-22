@@ -44,6 +44,7 @@
 #include <QDebug>
 #include <QDir>
 #include <QDirListing>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QStandardPaths>
@@ -59,8 +60,6 @@
 #include "StringUtils.h"
 
 #if defined Q_OS_WIN32
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
 #include <objidl.h>
 #include <shlguid.h>
 #include <shobjidl.h>
@@ -220,6 +219,7 @@ bool moveByCopy(const QString& source, const QString& dest)
     return true;
 }
 
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
 QString quoteArgs(const QStringList& args, const QString& wrap, const QString& escapeChar, bool wrapOnlyIfNeeded = false)
 {
     QString result;
@@ -244,6 +244,28 @@ QString quoteArgs(const QStringList& args, const QString& wrap, const QString& e
 
     return result;
 }
+#elif defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD) || defined(Q_OS_OPENBSD)
+QString quoteDesktopExecArg(QString arg)
+{
+    // See https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html
+    arg.replace(R"(\)", R"(\\\\)");
+    arg.replace(R"($)", R"(\\$)");
+    arg.replace(R"(")", R"(\")");
+    arg.replace(R"(`)", R"(\`)");
+    arg.replace(R"(%)", R"(%%)");
+    return QStringLiteral("\"") + arg + QStringLiteral("\"");
+}
+
+QString quoteDesktopExecArgs(const QStringList& args)
+{
+    QStringList result;
+    result.reserve(args.size());
+    for (auto arg : args) {
+        result.append(quoteDesktopExecArg(arg));
+    }
+    return result.join(' ');
+}
+#endif
 }  // namespace
 namespace FS {
 
@@ -485,28 +507,7 @@ bool copy::operator()(const QString& offset, bool dryRun)
             qDebug() << "EXPECTED: Link failure, Windows requires permissions for symlinks";
             qDebug() << "attempting to run symlinking with privilege";
 
-            QEventLoop loop;
-            bool gotPrivResults = false;
-
-            connect(&folderLink, &FS::create_link::finishedPrivileged, this, [&gotPrivResults, &loop](bool gotResults) {
-                if (!gotResults) {
-                    qDebug() << "Privileged run exited without results!";
-                }
-                gotPrivResults = gotResults;
-                loop.quit();
-            });
-            folderLink.runPrivileged();
-
-            loop.exec();  // wait for the finished signal
-
-            for (auto result : folderLink.getResults()) {
-                if (result.err_value != 0) {
-                    thereWereErrors = true;
-                }
-            }
-            if (thereWereErrors) {
-                qDebug() << "errors encountered while trying to link files";
-            }
+            thereWereErrors = !folderLink.runPrivilegedAndWait();
         }
     }
 #endif
@@ -653,14 +654,13 @@ void create_link::runPrivileged(const QString& offset)
     m_linked = 0;  // reset counter
     m_pathResults.clear();
     m_linksToMake.clear();
-
-    bool gotResults = false;
+    m_gotPrivilegedResults = false;
 
     makeLinkList(offset);
 
     QString serverName = BuildConfig.LAUNCHER_APP_BINARY_NAME + "_filelink_server" + StringUtils::getRandomAlphaNumeric();
 
-    connect(&m_linkServer, &QLocalServer::newConnection, this, [this, &gotResults]() {
+    connect(&m_linkServer, &QLocalServer::newConnection, this, [this]() {
         qDebug() << "Client connected, sending out pairs";
         // construct block of data to send
         QByteArray block;
@@ -727,7 +727,7 @@ void create_link::runPrivileged(const QString& offset)
                 }
                 m_pathResults.append(result);
             }
-            gotResults = true;
+            m_gotPrivilegedResults = true;
             qDebug() << "results received, closing connection";
             clientConnection->close();
         });
@@ -740,14 +740,39 @@ void create_link::runPrivileged(const QString& offset)
     qDebug() << "Listening on pipe" << serverName;
     if (!m_linkServer.listen(serverName)) {
         qDebug() << "Unable to start local pipe server on" << serverName << ":" << m_linkServer.errorString();
+        QMetaObject::invokeMethod(this, [this]() { emit finishedPrivileged(false); }, Qt::QueuedConnection);
         return;
     }
 
     auto* linkFileProcess = new ExternalLinkFileProcess(serverName, m_useHardLinks, this);
-    connect(linkFileProcess, &ExternalLinkFileProcess::processExited, this, [this, &gotResults]() { emit finishedPrivileged(gotResults); });
+    connect(linkFileProcess, &ExternalLinkFileProcess::processExited, this, [this]() { emit finishedPrivileged(m_gotPrivilegedResults); });
     connect(linkFileProcess, &ExternalLinkFileProcess::finished, linkFileProcess, &QObject::deleteLater);
 
     linkFileProcess->start();
+}
+
+bool create_link::runPrivilegedAndWait(const QString& offset)
+{
+    QEventLoop loop;
+    bool gotResults = false;
+
+    connect(this, &create_link::finishedPrivileged, &loop, [&gotResults, &loop](bool results) {
+        if (!results) {
+            qDebug() << "Privileged run exited without results!";
+        }
+        gotResults = results;
+        loop.quit();
+    });
+    runPrivileged(offset);
+
+    loop.exec();  // wait for the finished signal
+
+    bool thereWereErrors =
+        std::any_of(m_pathResults.cbegin(), m_pathResults.cend(), [](const LinkResult& result) { return result.err_value != 0; });
+    if (thereWereErrors) {
+        qDebug() << "errors encountered while trying to link files";
+    }
+    return gotResults && !thereWereErrors;
 }
 
 void ExternalLinkFileProcess::runLinkFile()
@@ -817,6 +842,19 @@ bool deletePath(QString path)
     }
 
     return err.value() == 0;
+}
+
+Result<> deleteRecursively(QString path)
+{
+    std::error_code err;
+
+    fs::remove_all(StringUtils::toStdString(std::move(path)), err);
+
+    if (err) {
+        return std::unexpected{ "Unable to recursively delete path " + path + ": " + QString::fromStdString(err.message()) };
+    }
+
+    return {};
 }
 
 bool deleteContents(const QString& path)
@@ -988,6 +1026,17 @@ QString NormalizePath(const QString& path)
     return newAbsolute;
 }
 
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+QString quoteShortcutArgs(const QStringList& args)
+{
+#ifdef Q_OS_WIN
+    return quoteArgs(args, "\"", "\\\"", true);
+#elifdef Q_OS_MACOS
+    return quoteArgs(args, "\"", "\\\"");
+#endif
+}
+#endif
+
 namespace {
 const QString g_badChars = "<>:\"|?*\r\n!";
 QString removeChars(QString source, QChar replace, const QString& extraChars = "")
@@ -1105,7 +1154,7 @@ QString createShortcut(QString destination, const QString& target, const QString
     }
     QTextStream stream(&f);
 
-    auto argstring = quoteArgs(args, "\"", "\\\"");
+    auto argstring = quoteShortcutArgs(args);
 
     stream << "#!/bin/bash" << "\n";
     stream << "\"" << target << "\" " << argstring << "\n";
@@ -1151,12 +1200,14 @@ QString createShortcut(QString destination, const QString& target, const QString
     }
     QTextStream stream(&f);
 
-    auto argstring = quoteArgs(args, "'", "'\\''");
+    QStringList execArgs = args;
+    execArgs.prepend(target);
+    auto argstring = quoteDesktopExecArgs(execArgs);
 
     stream << "[Desktop Entry]" << "\n";
     stream << "Type=Application" << "\n";
     stream << "Categories=Game;ActionGame;AdventureGame;Simulation" << "\n";
-    stream << "Exec=\"" << target.toLocal8Bit() << "\" " << argstring.toLocal8Bit() << "\n";
+    stream << "Exec=" << argstring.toLocal8Bit() << "\n";
     stream << "Name=" << name.toLocal8Bit() << "\n";
     if (!icon.isEmpty()) {
         stream << "Icon=" << icon.toLocal8Bit() << "\n";
@@ -1195,75 +1246,23 @@ QString createShortcut(QString destination, const QString& target, const QString
         return QString();
     }
 
-    auto argStr = quoteArgs(args, "\"", "\\\"", true);
-    if (argStr.length() >= MAX_PATH) {
-        qWarning() << "Arguments string is too long!";
+    const auto shellLink = DesktopServices::createShellLink(absoluteTarget, args, targetInfo.absolutePath(), icon);
+    if (!shellLink) {
+        qWarning() << shellLink.error();
         return QString();
     }
 
-    HRESULT hres;
-
-    // ...yes, you need to initialize the entire COM stack just to make a shortcut
-    hres = CoInitialize(nullptr);
-    if (FAILED(hres)) {
-        qWarning() << "Failed to initialize COM!";
+    // query an IPersistFile interface from our IShellLink instance
+    // this is the interface that will actually let us save the shortcut to disk!
+    const auto persistFile = shellLink.value().as<IPersistFile>();
+    const auto saved = persistFile->Save(destination.toStdWString().c_str(), TRUE);
+    if (FAILED(saved)) {
+        qWarning() << "IPersistFile->Save() failed";
+        qWarning() << "hres = " << saved;
         return QString();
     }
 
-    WCHAR wsz[MAX_PATH];
-
-    IShellLink* psl;
-
-    // create an IShellLink instance - this stores the shortcut's attributes
-    hres = CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, IID_IShellLink, (LPVOID*)&psl);
-    if (SUCCEEDED(hres)) {
-        wmemset(wsz, 0, MAX_PATH);
-        absoluteTarget.toWCharArray(wsz);
-        psl->SetPath(wsz);
-
-        wmemset(wsz, 0, MAX_PATH);
-        argStr.toWCharArray(wsz);
-        psl->SetArguments(wsz);
-
-        wmemset(wsz, 0, MAX_PATH);
-        targetInfo.absolutePath().toWCharArray(wsz);
-        psl->SetWorkingDirectory(wsz);  // "Starts in" attribute
-
-        if (!icon.isEmpty()) {
-            wmemset(wsz, 0, MAX_PATH);
-            icon.toWCharArray(wsz);
-            psl->SetIconLocation(wsz, 0);
-        }
-
-        // query an IPersistFile interface from our IShellLink instance
-        // this is the interface that will actually let us save the shortcut to disk!
-        IPersistFile* ppf;
-        hres = psl->QueryInterface(IID_IPersistFile, (LPVOID*)&ppf);
-        if (SUCCEEDED(hres)) {
-            wmemset(wsz, 0, MAX_PATH);
-            destination.toWCharArray(wsz);
-            hres = ppf->Save(wsz, TRUE);
-            if (FAILED(hres)) {
-                qWarning() << "IPresistFile->Save() failed";
-                qWarning() << "hres =" << hres;
-            }
-            ppf->Release();
-        } else {
-            qWarning() << "Failed to query IPersistFile interface from IShellLink instance";
-            qWarning() << "hres =" << hres;
-        }
-        psl->Release();
-    } else {
-        qWarning() << "Failed to create IShellLink instance";
-        qWarning() << "hres =" << hres;
-    }
-
-    // go away COM, nobody likes you
-    CoUninitialize();
-
-    if (SUCCEEDED(hres))
-        return destination;
-    return QString();
+    return destination;
 #else
     qWarning("Desktop Shortcuts not supported on your platform!");
     return QString();
@@ -1855,13 +1854,25 @@ QString getUniqueResourceName(const QString& filePath)
     return newFileName;
 }
 
+Result<QString> getSafePathInRoot(const QString& basePath, const QString& entryName)
+{
+    auto safeName = FS::RemoveInvalidPathChars(entryName);
+    auto fullPath = FS::PathCombine(basePath, safeName);
+    auto baseUrl = QUrl::fromLocalFile(basePath);
+    auto fullUrl = QUrl::fromLocalFile(fullPath);
+    if (baseUrl != fullUrl && !baseUrl.isParentOf(fullUrl)) {
+        return std::unexpected("Path is outside root");
+    }
+    return fullPath;
+}
+
 bool removeFiles(const QStringList& listFile)
 {
     bool ret = true;
     // For each file
     for (int i = 0; i < listFile.count(); i++) {
         // Remove
-        ret = ret && QFile::remove(listFile.at(i));
+        ret = QFile::remove(listFile.at(i)) && ret;
     }
     return ret;
 }

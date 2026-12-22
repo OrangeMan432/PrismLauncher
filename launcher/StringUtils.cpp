@@ -36,9 +36,12 @@
 
 #include "StringUtils.h"
 
+#include <QLocale>
 #include <QRegularExpression>
 #include <QUuid>
 #include <cmath>
+
+#include "DesktopServices.h"
 
 /// If you're wondering where these came from exactly, then know you're not the only one =D
 
@@ -159,23 +162,32 @@ QString StringUtils::truncateUrlHumanFriendly(QUrl& url, int max_len, bool hard_
     return url_compact;
 }
 
-static const QStringList s_units_si{ "KB", "MB", "GB", "TB" };
-static const QStringList s_units_kibi{ "KiB", "MiB", "GiB", "TiB" };
-
-QString StringUtils::humanReadableFileSize(double bytes, bool use_si, int decimal_points)
+QString StringUtils::humanReadableFileSize(qint64 bytes, int decimalPoint)
 {
-    const QStringList units = use_si ? s_units_si : s_units_kibi;
-    const int scale = use_si ? 1000 : 1024;
-
-    int u = -1;
-    double r = pow(10, decimal_points);
-
-    do {
-        bytes /= scale;
-        u++;
-    } while (round(abs(bytes) * r) / r >= scale && u < units.length() - 1);
-
-    return QString::number(bytes, 'f', 2) + " " + units[u];
+    const QLocale locale;
+#ifdef Q_OS_WIN
+    const auto format = QLocale::DataSizeTraditionalFormat;
+#elifdef Q_OS_MACOS
+    // https://support.apple.com/en-us/102119
+    const auto format = QLocale::DataSizeSIFormat;
+#elif defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD) || defined(Q_OS_OPENBSD)
+    // GNOME doesn't allow configuring units, and sticks with the glib default of SI https://docs.gtk.org/glib/func.format_size.html
+    //
+    // Some GTK desktops (like MATE) do allow users to configure units, but still default to SI
+    // https://github.com/PrismLauncher/PrismLauncher/pull/6451#issuecomment-7439025692
+    //
+    // Plasma (and most Unix tools) use IEC by default https://api.kde.org/kformat.html#BinaryUnitDialect-enum
+    //
+    // Interestingly, Ubuntu also has a "Units Policy" that enforces IEC
+    // https://ubuntu.com/project/docs/how-ubuntu-is-made/concepts/units-policy/
+    //
+    // Most desktops are GTK, so it's a safe bet to stick with their defaults unless we're on Plasma or Ubuntu
+    const auto desktop = DesktopServices::desktopEnvironment();
+    const auto format = desktop == "KDE" || desktop == "ubuntu:GNOME" ? QLocale::DataSizeIecFormat : QLocale::DataSizeSIFormat;
+#else
+    const auto format = QLocale::DataSizeIecFormat;
+#endif
+    return locale.formattedDataSize(bytes, decimalPoint, format);
 }
 
 QString StringUtils::getRandomAlphaNumeric()
@@ -185,8 +197,12 @@ QString StringUtils::getRandomAlphaNumeric()
 
 QPair<QString, QString> StringUtils::splitFirst(const QString& s, const QString& sep, Qt::CaseSensitivity cs)
 {
-    QString left, right;
+    QString left;
+    QString right;
     auto index = s.indexOf(sep, 0, cs);
+    if (index == -1) {
+        return qMakePair(s, "");
+    }
     left = s.mid(0, index);
     right = s.mid(index + sep.length());
     return qMakePair(left, right);
@@ -194,18 +210,26 @@ QPair<QString, QString> StringUtils::splitFirst(const QString& s, const QString&
 
 QPair<QString, QString> StringUtils::splitFirst(const QString& s, QChar sep, Qt::CaseSensitivity cs)
 {
-    QString left, right;
+    QString left;
+    QString right;
     auto index = s.indexOf(sep, 0, cs);
+    if (index == -1) {
+        return qMakePair(s, "");
+    }
     left = s.mid(0, index);
-    right = s.mid(left.length() + 1);
+    right = s.mid(index + 1);
     return qMakePair(left, right);
 }
 
 QPair<QString, QString> StringUtils::splitFirst(const QString& s, const QRegularExpression& re)
 {
-    QString left, right;
+    QString left;
+    QString right;
     QRegularExpressionMatch match;
     auto index = s.indexOf(re, 0, &match);
+    if (index == -1) {
+        return qMakePair(s, "");
+    }
     left = s.mid(0, index);
     auto end = match.hasMatch() ? left.length() + match.capturedLength() : left.length() + 1;
     right = s.mid(end);

@@ -34,6 +34,7 @@
 #include "minecraft/mod/ModFolderModel.h"
 #include "modplatform/ModIndex.h"
 #include "modplatform/flame/FlameModIndex.h"
+#include "modplatform/flame/FlamePackIndex.h"
 #include "modplatform/helpers/HashUtils.h"
 #include "tasks/Task.h"
 
@@ -247,67 +248,82 @@ void FlamePackExportTask::getProjectsInfo()
     }
 
     Task::Ptr projTask;
-    QByteArray* response = nullptr;
 
     if (addonIds.isEmpty()) {
         buildZip();
         return;
     }
     if (addonIds.size() == 1) {
-        std::tie(projTask, response) = FlameAPI::get().getProject(*addonIds.begin());
+        auto [projectTask, response] = FlameAPI::get().getProjectTask(*addonIds.begin());
+        projTask = projectTask;
+        connect(projTask.get(), &Task::succeeded, this, [this, response, addonIds] {
+            setStatus(tr("Parsing API response from CurseForge for '%1'...").arg(response->name));
+
+            for (const auto& key : resolvedFiles.keys()) {
+                auto val = resolvedFiles.value(key);
+                if (val.addonId == response->addonId) {
+                    val.name = response->name;
+                    val.slug = response->slug;
+                    QStringList authors;
+                    for (const auto& author : response->authors) {
+                        authors << author.name;
+                    }
+
+                    val.authors = authors.join(", ");
+                    resolvedFiles[key] = val;
+                }
+            }
+
+            buildZip();
+        });
     } else {
+        QByteArray* response = nullptr;
         std::tie(projTask, response) = FlameAPI::get().getProjects(addonIds);
+        connect(projTask.get(), &Task::succeeded, this, [this, response, addonIds] {
+            auto doc = Json::requireObject(*response).and_then([addonIds](const auto& v) { return Json::requireArray(v, "data"); });
+            if (!doc) {
+                qWarning() << "Error while parsing JSON response from CurseForge projects task:" << doc.error();
+                qWarning() << *response;
+                emitFailed(doc.error());
+                return;
+            }
+
+            for (auto entry : doc.value()) {
+                auto parse = [&entry, this] -> Result<> {
+                    TRY_INTO(const auto& entryObj, Json::requireObject(entry))
+
+                    TRY_INTO(const auto& name, Json::requireString(entryObj, "name"))
+                    setStatus(tr("Parsing API response from CurseForge for '%1'...").arg(name));
+
+                    ModPlatform::IndexedPack pack;
+                    TRY(Flame::Parse::loadIndexedPack(pack, entryObj))
+
+                    for (const auto& key : resolvedFiles.keys()) {
+                        auto val = resolvedFiles.value(key);
+                        if (val.addonId == pack.addonId) {
+                            val.name = pack.name;
+                            val.slug = pack.slug;
+                            QStringList authors;
+                            for (const auto& author : pack.authors) {
+                                authors << author.name;
+                            }
+
+                            val.authors = authors.join(", ");
+                            resolvedFiles[key] = val;
+                        }
+                    }
+                    return {};
+                };
+                if (auto res = parse(); !res) {
+                    qDebug() << res.error();
+                    qDebug() << *doc;
+                    continue;
+                }
+            }
+            buildZip();
+        });
     }
 
-    connect(projTask.get(), &Task::succeeded, this, [this, response, addonIds] {
-        auto doc = Json::requireObject(*response).and_then([addonIds](const auto& v) -> Result<QJsonArray> {
-            if (addonIds.size() == 1) {
-                TRY_INTO(const auto& obj, Json::requireObject(v, "data", "data"))
-                return { { obj } };
-            }
-            return Json::requireArray(v, "data");
-        });
-        if (!doc) {
-            qWarning() << "Error while parsing JSON response from CurseForge projects task:" << doc.error();
-            qWarning() << *response;
-            emitFailed(doc.error());
-            return;
-        }
-
-        for (auto entry : doc.value()) {
-            auto parse = [&entry, this] -> Result<> {
-                TRY_INTO(const auto& entryObj, Json::requireObject(entry))
-
-                TRY_INTO(const auto& name, Json::requireString(entryObj, "name"))
-                setStatus(tr("Parsing API response from CurseForge for '%1'...").arg(name));
-
-                ModPlatform::IndexedPack pack;
-                TRY(FlameMod::loadIndexedPack(pack, entryObj))
-
-                for (const auto& key : resolvedFiles.keys()) {
-                    auto val = resolvedFiles.value(key);
-                    if (val.addonId == pack.addonId) {
-                        val.name = pack.name;
-                        val.slug = pack.slug;
-                        QStringList authors;
-                        for (const auto& author : pack.authors) {
-                            authors << author.name;
-                        }
-
-                        val.authors = authors.join(", ");
-                        resolvedFiles[key] = val;
-                    }
-                }
-                return {};
-            };
-            if (auto res = parse(); !res) {
-                qDebug() << res.error();
-                qDebug() << *doc;
-                continue;
-            }
-        }
-        buildZip();
-    });
     connect(projTask.get(), &Task::failed, this, &FlamePackExportTask::emitFailed);
     connect(projTask.get(), &Task::aborted, this, &FlamePackExportTask::emitAborted);
     task.reset(projTask);
@@ -368,36 +384,49 @@ QByteArray FlamePackExportTask::generateIndex()
     QJsonObject version;
 
     auto profile = m_options.instance->getPackProfile();
-    // collect all supported components
     const ComponentPtr minecraft = profile->getComponent("net.minecraft");
-    const ComponentPtr quilt = profile->getComponent("org.quiltmc.quilt-loader");
-    const ComponentPtr fabric = profile->getComponent("net.fabricmc.fabric-loader");
-    const ComponentPtr forge = profile->getComponent("net.minecraftforge");
-    const ComponentPtr neoforge = profile->getComponent("net.neoforged");
-
-    // convert all available components to mrpack dependencies
-    if (minecraft != nullptr)
+    if (minecraft != nullptr) {
         version["version"] = minecraft->m_version;
-    QString id;
-    if (quilt != nullptr)
-        id = "quilt-" + quilt->m_version;
-    else if (fabric != nullptr)
-        id = "fabric-" + fabric->m_version;
-    else if (forge != nullptr)
-        id = "forge-" + forge->m_version;
-    else if (neoforge != nullptr) {
-        id = "neoforge-";
-        if (minecraft->m_version == "1.20.1")
-            id += "1.20.1-";
-        id += neoforge->m_version;
     }
-    version["modLoaders"] = QJsonArray();
-    if (!id.isEmpty()) {
-        QJsonObject loader;
-        loader["id"] = id;
-        loader["primary"] = true;
-        version["modLoaders"] = QJsonArray({ loader });
+
+    QJsonArray loadersArray;
+    const auto modLoaders = profile->getModLoaders();
+    bool chosePrimary = false;
+    for (const auto loader : ModLoaderType::all()) {
+        if (!modLoaders.contains(loader)) {
+            continue;
+        }
+
+        QString prefix;
+        switch (loader.value()) {
+            case ModLoaderType::Quilt:
+                prefix = "quilt";
+                break;
+            case ModLoaderType::Fabric:
+                prefix = "fabric";
+                break;
+            case ModLoaderType::Forge:
+                prefix = "forge";
+                break;
+            case ModLoaderType::NeoForge:
+                prefix = "neoforge";
+                if (minecraft != nullptr && minecraft->m_version == "1.20.1") {
+                    prefix += "-1.20.1";
+                }
+                break;
+            default:
+                logWarning(tr("CurseForge packs do not support %1").arg(loader.displayName()));
+                continue;
+        }
+
+        const auto loaderVersion = profile->getComponentVersion(loader.componentId().value());
+        loadersArray.append(QJsonObject{
+            { "id", prefix + "-" + loaderVersion },
+            { "primary", !chosePrimary },
+        });
+        chosePrimary = true;
     }
+    version["modLoaders"] = loadersArray;
 
     if (m_options.recommendedRAM > 0)
         version["recommendedRam"] = m_options.recommendedRAM;
